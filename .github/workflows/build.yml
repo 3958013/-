@@ -1,4 +1,4 @@
-name: Build Windows EXE
+name: Build Windows EXE (Win7-Win11)
 
 on:
   push:
@@ -10,39 +10,131 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, x64]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install PyInstaller
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install "pyinstaller>=6.10"
-
-      - name: Build portable onefile exe
-        run: >
-          pyinstaller --noconfirm --clean --onefile --windowed
-          --name DesktopReminder
-          --exclude-module jeepney --exclude-module dbus
-          desktop_reminder.py
-
-      - name: Verify exe
+      - name: Install Python 3.8.10 (${{ matrix.arch }}) and PyInstaller 5.13.2
         shell: pwsh
         run: |
-          $f = Get-Item "dist\DesktopReminder.exe"
-          Write-Output "EXE_SIZE=$($f.Length)"
-          if ($f.Length -lt 1000000) { throw "Built exe is unexpectedly small" }
+          $arch = "${{ matrix.arch }}"
+          if ($arch -eq "x86") {
+            $url = "https://www.python.org/ftp/python/3.8.10/python-3.8.10.exe"
+          } else {
+            $url = "https://www.python.org/ftp/python/3.8.10/python-3.8.10-amd64.exe"
+          }
+          $pyDir = "C:\py3810-$arch"
+          $inst = "C:\py3810-$arch-install.exe"
+          Invoke-WebRequest -Uri $url -OutFile $inst
+          $proc = Start-Process -FilePath $inst -ArgumentList "/quiet","InstallAllUsers=0","TargetDir=$pyDir","Include_pip=1","Include_tcltk=1","Include_test=0","Include_doc=0","Include_launcher=0","AssociateFiles=0","Shortcuts=0","PrependPath=0" -Wait -PassThru
+          Write-Output "installer_exit=$($proc.ExitCode)"
+          $py = Join-Path $pyDir "python.exe"
+          if (-not (Test-Path $py)) { throw "Python 3.8.10 $arch not installed to $pyDir" }
+          & $py -c "import sys, tkinter; print(sys.version); print('is64=', sys.maxsize > 2**32)"
+          if ($LASTEXITCODE -ne 0) { throw "Python sanity check failed" }
+          & $py -m pip install --disable-pip-version-check "pip<25"
+          & $py -m pip install --disable-pip-version-check "pyinstaller==5.13.2"
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller install failed" }
 
-      - name: Publish release asset
+      - name: Build exe with bundled UCRT runtime
+        shell: pwsh
+        run: |
+          $arch = "${{ matrix.arch }}"
+          $py = "C:\py3810-$arch\python.exe"
+
+          $ucrtDir = $null
+          $root = "C:\Program Files (x86)\Windows Kits\10\Redist"
+          if (Test-Path $root) {
+            $hit = Get-ChildItem $root -Recurse -Filter "ucrtbase.dll" -ErrorAction SilentlyContinue |
+              Where-Object { $_.DirectoryName -match ("\\" + $arch + "$") } |
+              Select-Object -First 1
+            if ($hit) { $ucrtDir = $hit.DirectoryName }
+          }
+          if (-not $ucrtDir) { throw "UCRT redist DLLs ($arch) not found on runner" }
+          Write-Output "UCRT_DIR=$ucrtDir"
+          $dlls = Get-ChildItem $ucrtDir -Filter "*.dll"
+          Write-Output "UCRT_DLL_COUNT=$($dlls.Count)"
+          if ($dlls.Count -lt 20) { throw "UCRT DLL set incomplete: $($dlls.Count)" }
+
+          $common = @("--noconfirm","--clean","--windowed","--exclude-module","jeepney","--exclude-module","dbus")
+          foreach ($d in $dlls) { $common += "--add-binary"; $common += "$($d.FullName);." }
+          $vcr = "C:\py3810-$arch\vcruntime140.dll"
+          if (Test-Path $vcr) { $common += "--add-binary"; $common += "$vcr;." }
+
+          & $py -m PyInstaller @common --onefile --name "DesktopReminder-$arch" desktop_reminder.py
+          if ($LASTEXITCODE -ne 0) { throw "onefile build failed" }
+
+          if ($arch -eq "x86") {
+            & $py -m PyInstaller @common --onedir --name "DesktopReminder-Portable-x86" desktop_reminder.py
+            if ($LASTEXITCODE -ne 0) { throw "onedir build failed" }
+            Compress-Archive -Path "dist\DesktopReminder-Portable-x86\*" -DestinationPath "dist\DesktopReminder-Portable-x86.zip" -Force
+          }
+
+      - name: Verify PE header, machine type and size
+        shell: pwsh
+        run: |
+          $arch = "${{ matrix.arch }}"
+          $expected = if ($arch -eq "x86") { 0x14C } else { 0x8664 }
+          $f = Get-Item "dist\DesktopReminder-$arch.exe"
+          Write-Output "FILE=$($f.Name) SIZE=$($f.Length)"
+          if ($f.Length -lt 6000000) { throw "exe too small: $($f.Length)" }
+          $fs = [System.IO.File]::OpenRead($f.FullName)
+          try {
+            $br = New-Object System.IO.BinaryReader($fs)
+            if ($br.ReadUInt16() -ne 0x5A4D) { throw "missing MZ" }
+            $fs.Position = 0x3C
+            $peOff = $br.ReadInt32()
+            $fs.Position = $peOff
+            if ($br.ReadUInt32() -ne 0x00004550) { throw "missing PE signature" }
+            $machine = $br.ReadUInt16()
+          } finally { $fs.Close() }
+          Write-Output ("MACHINE=0x{0:X4}" -f $machine)
+          if ($machine -ne $expected) { throw "machine mismatch: $machine" }
+          Write-Output ("SHA256=" + (Get-FileHash $f.FullName -Algorithm SHA256).Hash)
+
+      - name: Upload exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: exe-${{ matrix.arch }}
+          path: dist/DesktopReminder-${{ matrix.arch }}.exe
+          if-no-files-found: error
+
+      - name: Upload portable zip artifact
+        if: matrix.arch == 'x86'
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-zip
+          path: dist/DesktopReminder-Portable-x86.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -la artifacts
+
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0-win
-          name: Desktop Reminder Windows Portable v1.0
-          files: dist/DesktopReminder.exe
+          tag_name: v1.1-win7-win11
+          name: Desktop Reminder Portable v1.1 (Windows 7 SP1 - Windows 11)
+          body: |
+            Python 3.8.10 + PyInstaller 5.13.2, UCRT runtime DLLs bundled.
+
+            - DesktopReminder-x86.exe: 32-bit onefile, runs on Win7 SP1 x86/x64 through Win11 x64
+            - DesktopReminder-x64.exe: 64-bit onefile, runs on Win7 SP1 x64 through Win11 x64
+            - DesktopReminder-Portable-x86.zip: portable folder edition with all runtime DLLs exposed
+          files: artifacts/**
           fail_on_unmatched_files: true
