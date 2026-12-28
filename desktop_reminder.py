@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-桌面提醒工具（v1.3.1 · Windows 免安装版）
+桌面提醒工具（v1.5.0 · Windows 免安装版）
 
 功能：
 - 一条条录入提醒内容，不限条数（无上限）、不限字数；每条自动记录输入日期，导出时单列保存
 - 所有运行文件集中在同一文件夹，整个文件夹可复制到其他位置直接使用
 - 三种状态：待办中 / 办理中 / 已完成，不同颜色标注
 - 工作日工作时段（默认周一至周五 8:30—17:00，可在“工作时段”里自主设置工作日和起止时间）
-  每 10 分钟只闪烁提醒一条内容（全系统同一时段只闪一条，多副本/重启/时钟校准也不会连弹），
-  按录入顺序逐条轮流，每条按序号使用不同颜色；未完成才提醒
-- 一轮内每条未完成提醒只闪一次：该条 60 秒内没被处理就自动停止闪烁，到下一个 10 分钟时段闪下一条；
-  没处理的内容留在清单里，等这一轮全部走完后的下一轮再提醒，本轮内不插队重复
+  每 10 分钟只闪烁提醒一条内容（全系统同一时段只闪一条，且两次闪烁至少间隔 3 分钟，
+  多副本/重启/时钟校准/休眠补查/旧进程残留都不会连弹），按录入顺序逐条轮流，每条按序号使用不同颜色；未完成才提醒
+- 一轮内每条未完成提醒只闪一次：该条 60 秒内没被处理就自动停止闪烁并退出，到下一个 10 分钟时段闪下一条；
+  没处理的内容留在清单里，等这一轮全部走完后的下一轮再提醒，本轮内不插队重复；轮次进度写入数据文件，
+  退出重开/重启电脑也接着走，不会把上一轮没处理的过程从头再演一遍
 - 提醒内容和编辑内容默认全部保存：停止输入约 1.2 秒自动写回并落盘，编辑框失焦、隐藏主窗、退出前也会保存；
   取消编辑回滚到原文
 - 已完成提醒满 1 天后弹窗提示：可【导出备份】（写出“已完成提醒备份_时间戳.txt”，含完成时间）、
@@ -24,9 +25,14 @@
 - 闪烁条与单条提醒窗正文较长时，可用鼠标滚轮上下滑动查看全部（按钮始终可见）
 - 数据保存位置可自定义：运行期间可在“数据位置”里随时更改文件夹，选择文件夹时路径后可直接“新建文件夹”，立即迁移并记住
 - 提醒内容支持一键清除全部（点清单上方“一键清除”，确认后清空并保存）
+- 支持导入提醒：可使用本应用导出的 Markdown/CSV/TXT 文件（自动识别），也可用纯文本一行一条；导入后全部默认“待办中”，
+  导入窗内置“生成模板”，一键在桌面生成纯文本与导出格式两份模板
+- 选择文件夹时可在整个电脑范围内自由选择：路径框直接输入任意路径（根目录、其它分区、U 盘、隐藏文件夹），
+  下拉菜单列出所有磁盘/挂载点，可切换显示隐藏文件夹
 
-运行：python3 "桌面提醒工具.py"
-数据文件：默认同目录 reminders_data.json，可在程序内改到任意文件夹（含全部条数与编辑内容）
+运行：在 Windows 7 SP1 / 8 / 10 / 11 下直接双击 "桌面提醒工具.exe"（免安装，无需先装 Python）
+数据文件：默认同 exe 目录 reminders_data.json，可在程序内改到任意文件夹（含全部条数与编辑内容）
+Windows 说明：exe 放在只读目录（如 Program Files）时，配置与数据自动改存到 %APPDATA%\桌面提醒工具
 """
 
 import csv
@@ -38,6 +44,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -67,6 +74,26 @@ def _app_base_dir():
             os.makedirs(fallback, exist_ok=True)
             return fallback
     return os.path.dirname(os.path.realpath(__file__))
+
+
+def _system_desktop_dir():
+    """当前系统的“桌面”文件夹：Windows 优先取注册表中的真实桌面（兼容 OneDrive 重定向）。"""
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(260)
+            # CSIDL_DESKTOPDIRECTORY = 0x10
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf) == 0 and buf.value:
+                if os.path.isdir(buf.value):
+                    return buf.value
+        except Exception:
+            pass
+    home = os.path.expanduser("~")
+    for name in ("桌面", "Desktop"):
+        q = os.path.join(home, name)
+        if os.path.isdir(q):
+            return q
+    return home
 
 
 BASE_DIR = _app_base_dir()   # 整个文件夹可随意复制到别处使用
@@ -99,16 +126,34 @@ def _resolve_data_dir():
 
 DATA_DIR = _resolve_data_dir()
 DATA_FILE = os.path.join(DATA_DIR, "reminders_data.json")
+RUNTIME_LOG_FILE = os.path.join(DATA_DIR, "提醒运行日志.log")
+
+
+def runtime_log(msg):
+    """把关键调度动作写进数据文件夹的“提醒运行日志.log”（最多保留约 300 行），方便核对每次弹没弹、为什么弹。"""
+    if os.environ.get("REMINDER_NO_LOG"):
+        return
+    try:
+        os.makedirs(os.path.dirname(RUNTIME_LOG_FILE) or ".", exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(RUNTIME_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (ts, msg))
+        if os.path.getsize(RUNTIME_LOG_FILE) > 200 * 1024:
+            with open(RUNTIME_LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                lines = f.readlines()[-300:]
+            with open(RUNTIME_LOG_FILE, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+    except Exception:
+        pass
 
 
 def _default_export_dir():
     env = os.environ.get("REMINDER_EXPORT_DIR")
     if env:
         return env
-    for name in ("桌面", "Desktop"):
-        p = os.path.join(os.path.expanduser("~"), name)
-        if os.path.isdir(p):
-            return os.path.join(p, "提醒导出")
+    desk = _system_desktop_dir()
+    if desk and os.path.isdir(desk):
+        return os.path.join(desk, "提醒导出")
     return os.path.join(BASE_DIR, "提醒导出")
 
 
@@ -169,6 +214,15 @@ def _pid_is_alive(pid):
             return _win_query_process(pid)[0]
         except Exception:
             return False
+    # Linux：僵尸进程（已退出待回收）不算活着
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            st = f.read().decode("utf-8", "ignore")
+        rp = st.rfind(")")
+        if rp != -1 and st[rp + 1:].strip().startswith("Z"):
+            return False
+    except OSError:
+        pass
     try:
         os.kill(pid, 0)
         return True
@@ -737,166 +791,131 @@ def build_palette(dark, accent=None):
 
 # ---- 全局闪烁互斥：多个副本同时运行时，同一时刻屏幕上只保留一条闪烁条 ----
 FLASH_LOCK_PATH = os.path.join(tempfile.gettempdir(), "desktop_reminder_flash_global.lock")
-FLASH_SLOT_MARK_PATH = os.path.join(tempfile.gettempdir(), "desktop_reminder_flash_slot.txt")
+FLASH_SLOT_MARK_PATH = os.path.join(tempfile.gettempdir(), "desktop_reminder_flash_slot.json")
+FLASH_MIN_GAP_SEC = 180   # 硬间隔：两次闪烁至少隔 3 分钟，任何情况下都不连弹
 _flash_lock_fd = None
 
 
-def _claim_flash_slot_win(key):
-    """Windows 版时段认领：独立锁文件做互斥，标记文件整份原子替换。
-
-    不在加锁区间里截断被锁文件（Windows 上锁定字节区间内截断会失败），也更抗断电写坏。
-    """
-    import msvcrt
-    lock_fd = None
+def _byte_lock_acquire(lock_path, blocking=True):
+    """跨平台文件字节锁：Linux 用 flock，Windows 用 msvcrt.locking（进程退出系统自动释放）。"""
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
     try:
-        lock_fd = os.open(FLASH_SLOT_MARK_PATH + ".lock", os.O_CREAT | os.O_RDWR, 0o666)
-        if os.fstat(lock_fd).st_size == 0:
-            os.write(lock_fd, b" ")
-        os.lseek(lock_fd, 0, os.SEEK_SET)
-        msvcrt.locking(lock_fd, msvcrt.LK_LOCK, 1)
-        try:
-            raw = ""
-            if os.path.exists(FLASH_SLOT_MARK_PATH):
-                with open(FLASH_SLOT_MARK_PATH, "r", encoding="utf-8", errors="ignore") as f:
-                    raw = f.read()
-            keys = [x.strip() for x in raw.splitlines() if x.strip()]
-            if key in keys:
-                return False
-            keys.append(key)
-            keys = keys[-400:]
-            tmp = FLASH_SLOT_MARK_PATH + ".%d.tmp" % os.getpid()
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write("\n".join(keys))
-            for _ in range(5):
-                try:
-                    os.replace(tmp, FLASH_SLOT_MARK_PATH)
-                    break
-                except OSError:
-                    time.sleep(0.05)
-            return True
-        finally:
-            try:
-                os.lseek(lock_fd, 0, os.SEEK_SET)
-                msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-    except OSError:
-        return True   # 写不了标记也不阻塞提醒（仍然有进程内 _slot_flash_key 兜底）
-    finally:
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
-
-
-def claim_flash_slot(key):
-    """全局“每个 10 分钟时段只闪一条”认领：本时段已被任一实例闪过则返回 False。
-
-    标记写在系统临时目录的 FLASH_SLOT_MARK_PATH 里，记录最近 400 个已闪时段的 key；
-    多个副本、重启后补查、时钟回拨/校准造成的重复触发，都不会在同一时段再弹第二条。
-    """
-    if IS_WIN:
-        return _claim_flash_slot_win(key)
-    try:
-        fd = os.open(FLASH_SLOT_MARK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
-    except OSError:
-        return True
-    locked = False
-    try:
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b" ")
+        os.lseek(fd, 0, os.SEEK_SET)
         if IS_WIN:
             import msvcrt
-            try:
-                if os.fstat(fd).st_size == 0:
-                    os.write(fd, b" ")
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                locked = True
-            except OSError:
-                pass
+            msvcrt.locking(fd, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            locked = True
-        os.lseek(fd, 0, os.SEEK_SET)
-        raw = os.read(fd, 8192).decode("utf-8", "ignore").strip()
-        keys = [x.strip() for x in raw.splitlines() if x.strip()]
-        if key in keys:
-            return False
-        keys.append(key)
-        keys = keys[-400:]
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.ftruncate(fd, 0)
-        os.write(fd, "\n".join(keys).encode("utf-8"))
-        return True
-    except OSError:
-        return True
-    finally:
-        if locked:
-            try:
-                if IS_WIN:
-                    import msvcrt
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, flags)
+    except Exception:
         try:
             os.close(fd)
         except OSError:
             pass
+        raise
+    return fd
+
+
+def _byte_lock_release(fd):
+    if fd is None:
+        return
+    try:
+        if IS_WIN:
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+    except Exception:
+        pass
+
+
+def _read_flash_slot_state():
+    try:
+        with open(FLASH_SLOT_MARK_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def claim_flash_slot(key, now_ts=None, gap_sec=None):
+    """全局“每个 10 分钟时段只闪一条”认领：本时段已被任一实例闪过则返回 False。
+
+    认领记录写在系统临时目录 FLASH_SLOT_MARK_PATH 里（JSON：最近 400 个已闪时段 key +
+    最近一次闪烁的时间戳 last_ts）。三重判定：
+      1. 同一时段 key 已记录（跨进程、重启补查、时钟回拨）→ 拒绝；
+      2. 距最近一次闪烁不足 gap_sec（默认 3 分钟，时钟不准/休眠补查/旧进程残留）→ 拒绝；
+      3. 都通过才写入本次记录并返回 True。
+    """
+    if now_ts is None:
+        now_ts = time.time()
+    if gap_sec is None:
+        gap_sec = FLASH_MIN_GAP_SEC
+    lock_fd = None
+    try:
+        lock_fd = _byte_lock_acquire(FLASH_SLOT_MARK_PATH + ".lock")
+    except Exception:
+        return True   # 锁都建不了时不卡提醒（进程内 _slot_flash_key / _last_flash_ts 仍在）
+    try:
+        st = _read_flash_slot_state()
+        keys = [str(x) for x in st.get("keys", []) if str(x).strip()]
+        try:
+            last_ts = float(st.get("last_ts", 0) or 0)
+        except (TypeError, ValueError):
+            last_ts = 0.0
+        if key in keys:
+            return False
+        if last_ts and 0 <= now_ts - last_ts < gap_sec:
+            return False
+        keys.append(str(key))
+        keys = keys[-400:]
+        st = {"keys": keys, "last_ts": float(now_ts), "last_key": str(key), "pid": os.getpid()}
+        tmp = FLASH_SLOT_MARK_PATH + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+        for _ in range(5):
+            try:
+                os.replace(tmp, FLASH_SLOT_MARK_PATH)
+                break
+            except OSError:
+                time.sleep(0.05)
+        return True
+    except Exception:
+        return True
+    finally:
+        _byte_lock_release(lock_fd)
 
 
 def try_acquire_flash_lock():
     """抢全系统唯一的闪烁权；抢不到说明已有另一条闪烁条在显示。"""
     global _flash_lock_fd
-    fd = None
+    if _flash_lock_fd is not None:
+        return False
     try:
-        if IS_WIN:
-            # Windows 用字节锁：进程崩溃或被杀时系统自动释放，不会像 O_EXCL 锁文件那样把后续提醒永久卡死
-            import msvcrt
-            fd = os.open(FLASH_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b" ")
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fd = os.open(FLASH_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _flash_lock_fd = fd
+        _flash_lock_fd = _byte_lock_acquire(FLASH_LOCK_PATH, blocking=False)
         return True
     except Exception:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        _flash_lock_fd = None
         return False
 
 
 def release_flash_lock():
     global _flash_lock_fd
-    if _flash_lock_fd is not None:
-        fd = _flash_lock_fd
-        _flash_lock_fd = None
-        try:
-            if IS_WIN:
-                import msvcrt
-                os.lseek(fd, 0, os.SEEK_SET)
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-                os.close(fd)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
-        except Exception:
-            pass
+    fd = _flash_lock_fd
+    _flash_lock_fd = None
+    _byte_lock_release(fd)
 
 
 def wake_existing():
@@ -1667,6 +1686,240 @@ class SystemIME:
             pass
 
 
+# ---------- 导入 / 模板 ----------
+IMPORT_CSV_HEADER = ["序号", "状态", "输入日期", "提醒内容", "创建时间", "更新时间", "完成时间"]
+IMPORT_TEMPLATE_PLAIN = "提醒导入模板_纯文本.txt"
+IMPORT_TEMPLATE_EXPORT = "提醒导入模板_导出格式.csv"
+IMPORT_MODE_LABELS = {
+    "auto": "自动识别",
+    "export": "导出格式文件",
+    "plain": "纯文本（一行一条）",
+}
+
+
+def desktop_dir():
+    """返回当前系统桌面文件夹（测试可用 REMINDER_DESKTOP_DIR 指定）。"""
+    env = os.environ.get("REMINDER_DESKTOP_DIR")
+    if env and os.path.isdir(env):
+        return env
+    return _system_desktop_dir()
+
+
+def decode_text_bytes(raw):
+    """读取导入文件：自动识别 UTF-8(含 BOM)、UTF-16、GB18030/GBK。"""
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        try:
+            return raw.decode("utf-16")
+        except Exception:
+            pass
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode("utf-8", "ignore")
+
+
+def read_import_file(path):
+    with open(path, "rb") as f:
+        return decode_text_bytes(f.read())
+
+
+def _norm_text(text):
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _looks_like_export_csv(text):
+    for line in _norm_text(text).split("\n"):
+        if line.strip():
+            first = line.lstrip("\ufeff")
+            return ("提醒内容" in first) and ("," in first or "\t" in first)
+    return False
+
+
+def _parse_export_csv(text):
+    """解析本应用导出的 CSV（按“提醒内容”列取值，忽略状态等其它列）。"""
+    try:
+        rows = list(csv.reader(io.StringIO(_norm_text(text))))
+    except Exception:
+        return None
+    if not rows:
+        return None
+    hdr_idx = col = None
+    for i, row in enumerate(rows[:10]):
+        cells = [str(c).strip().lstrip("\ufeff") for c in row]
+        if "提醒内容" in cells:
+            hdr_idx = i
+            col = cells.index("提醒内容")
+            break
+    if hdr_idx is None:
+        return None
+    out = []
+    for row in rows[hdr_idx + 1:]:
+        if col < len(row):
+            val = str(row[col]).strip()
+            if val:
+                out.append(val)
+    return out
+
+
+def _parse_export_txt(text):
+    """解析本应用导出的 TXT（“提醒清单”标题 +【待办中】分组 + 编号条目）。"""
+    text = _norm_text(text)
+    lines = text.split("\n")
+    firsts = [l.strip() for l in lines[:5] if l.strip()]
+    has_section = any(re.match(r"^【(待办中|办理中|已完成)】", l) for l in lines)
+    if not (has_section or (firsts and firsts[0] == "提醒清单")):
+        return None
+    out = []
+    entry = None
+
+    def finish():
+        nonlocal entry
+        if entry is not None:
+            body = "\n".join(entry).strip()
+            if body:
+                out.append(body)
+            entry = None
+
+    for line in lines:
+        if re.match(r"^【(待办中|办理中|已完成)】", line.strip()):
+            finish()
+            continue
+        m = re.match(r"^\d+\.\s?(.*)$", line)
+        if m:
+            finish()
+            entry = [m.group(1)]
+            continue
+        if entry is None:
+            continue
+        if re.match(r"^\s{3}输入日期：", line):
+            finish()
+            continue
+        if line.startswith("     "):
+            entry.append(line[5:])
+            continue
+        if not line.strip():
+            finish()
+            continue
+        entry.append(line.strip())
+    finish()
+    return out
+
+
+def _parse_export_md(text):
+    """解析本应用导出的 Markdown（# 提醒清单 + ## 状态分组 + 编号条目）。"""
+    text = _norm_text(text)
+    lines = text.split("\n")
+    has_title = any(l.strip().startswith("# 提醒清单") for l in lines[:8])
+    has_section = any(re.match(r"^##\s*(待办中|办理中|已完成)", l.strip()) for l in lines)
+    if not (has_title or has_section):
+        return None
+    out = []
+    entry = None
+
+    def finish():
+        nonlocal entry
+        if entry is not None:
+            body = "\n".join(entry).strip()
+            if body:
+                out.append(body)
+            entry = None
+
+    for line in lines:
+        if line.startswith("## "):
+            finish()
+            continue
+        m = re.match(r"^\d+\.\s(.*)$", line)
+        if m:
+            finish()
+            body = m.group(1).rstrip()
+            if body.startswith("~~") and body.endswith("~~") and len(body) >= 4:
+                body = body[2:-2].rstrip()
+            entry = [body]
+            continue
+        if entry is None:
+            continue
+        if re.match(r"^\s{3}-\s*输入日期：", line):
+            finish()
+            continue
+        if line.startswith("   "):
+            entry.append(line[3:])
+            continue
+        if not line.strip():
+            finish()
+            continue
+        entry.append(line.strip())
+    finish()
+    # 修正多行中因删除线 ~~ 导致的行尾：若正文里每行末尾带两个空格已由 strip 处理；这里只处理整体
+    return out
+
+
+def parse_import_content(text, mode="auto", filename=""):
+    """解析导入文件内容，返回 (提醒文本列表, 格式说明)；解析失败抛 ValueError。"""
+    text = _norm_text(text)
+    low = (filename or "").lower()
+    fmt = None
+    items = None
+    if mode in ("auto", "export"):
+        if _looks_like_export_csv(text):
+            items = _parse_export_csv(text)
+            fmt = "导出格式 CSV"
+        if items is None and (any(l.strip().startswith("# 提醒清单") for l in text.split("\n")[:8])
+                              or re.search(r"(?m)^##\s*(待办中|办理中|已完成)", text)):
+            items = _parse_export_md(text)
+            fmt = "导出格式 Markdown"
+        if items is None and (re.search(r"(?m)^【(待办中|办理中|已完成)】", text)
+                              or text.lstrip("\ufeff").startswith("提醒清单")):
+            items = _parse_export_txt(text)
+            fmt = "导出格式 TXT"
+        if items is None and low.endswith(".md"):
+            items = _parse_export_md(text)
+            fmt = "导出格式 Markdown"
+        if items is None and mode == "export":
+            raise ValueError("不是本应用导出的格式（未找到“提醒清单”标题或“提醒内容”列），可改选“自动识别”或“纯文本”再试")
+        if items is not None:
+            if not items:
+                raise ValueError("文件里没有可导入的提醒内容")
+            return items, fmt
+    # 纯文本：一行一条，空行忽略
+    plain = [line.strip() for line in text.split("\n") if line.strip()]
+    if not plain:
+        raise ValueError("文件里没有可导入的提醒内容")
+    return plain, "纯文本（一行一条）"
+
+
+def write_import_templates(out_dir=None):
+    """在桌面生成两份导入模板（纯文本一行一条、导出格式 CSV），返回生成的文件路径列表。"""
+    out_dir = out_dir or desktop_dir()
+    os.makedirs(out_dir, exist_ok=True)
+    now = datetime.datetime.now()
+    stamp = now.strftime("%Y%m%d_%H%M%S")
+    date = now.strftime("%Y-%m-%d")
+    ts = now.strftime("%Y-%m-%d %H:%M:%S")
+
+    def target(base):
+        q = os.path.join(out_dir, base)
+        if os.path.exists(q):
+            stem, ext = os.path.splitext(base)
+            q = os.path.join(out_dir, f"{stem}_{stamp}{ext}")
+        return q
+
+    samples = ["明天上午9点前提交周报", "给张主任回电话确认会议时间", "整理三季度台账并归档"]
+    p_plain = target(IMPORT_TEMPLATE_PLAIN)
+    with open(p_plain, "w", encoding="utf-8-sig", newline="") as f:
+        f.write("\n".join(samples) + "\n")
+    p_export = target(IMPORT_TEMPLATE_EXPORT)
+    buf = io.StringIO(newline="")
+    wtr = csv.writer(buf)
+    wtr.writerow(IMPORT_CSV_HEADER)
+    for i, t in enumerate(samples, 1):
+        wtr.writerow([i, "待办中", date, t, ts, ts, ""])
+    with open(p_export, "w", encoding="utf-8-sig", newline="") as f:
+        f.write(buf.getvalue())
+    return [p_plain, p_export]
+
+
 class ReminderApp:
     def __init__(self):
         self.tasks = []
@@ -1698,6 +1951,7 @@ class ReminderApp:
         self._popup_overflow = False  # 详情窗正文是否处于可滚动状态
         self.last_slot_key = slot_key(datetime.datetime.now())
         self._slot_flash_key = None   # 本进程已为哪个 10 分钟时段闪过（防同时段重复弹）
+        self._last_flash_ts = 0.0     # 本进程上一次真正弹出闪烁的时间戳（硬间隔防连弹）
         self.remind_cursor = None     # 上次提醒过的提醒 id，用于逐条轮换
         self._round_seen = set()      # 本轮已提醒过的提醒 id（本轮内不再重复，未处理的下轮再来）
         self._round_cursor_seq = None # 本轮上次提醒的录入序号（保持按录入顺序往后走）
@@ -1710,6 +1964,12 @@ class ReminderApp:
         self.editing_id = None    # 正在编辑的提醒 id
         self.edit_txt = None      # 正在编辑的 Text 控件
         self.export_win = None    # 导出弹窗
+        self.import_win = None    # 导入弹窗
+        self._import_mode = "auto"
+        self._import_mode_rows = {}
+        self._import_path_ent = None
+        self._import_hint = None
+        self._import_preview = None
         self.export_dir = DEFAULT_EXPORT_DIR
         self._export_selected = set()
         self._export_rows = {}
@@ -1740,6 +2000,8 @@ class ReminderApp:
         self._dc_view_w = 0
         self._dc_history = []         # 最近访问过的位置
         self._dc_mode = None          # 选择窗用途："data"（数据位置）/ "export"（导出文件夹）
+        self._dc_show_hidden = False  # 文件夹选择窗是否显示隐藏文件夹
+        self._dc_hide_btn = None
         self._dc_menu = None
         self._dc_item_menu = None     # 图标右键菜单
         self._dc_del_btn = None       # 底部“删除文件夹”按钮
@@ -1875,6 +2137,17 @@ class ReminderApp:
             pos = data.get("pos")
             if isinstance(pos, list) and len(pos) == 2:
                 self.win_x, self.win_y = int(pos[0]), int(pos[1])
+            # 轮次进度（本轮已闪过的 id / 本轮上次闪过的录入序号）：重启后接着走，不把上轮重复演一遍
+            ids = {t.get("id") for t in self.tasks}
+            rs = data.get("round_seen")
+            if isinstance(rs, list):
+                self._round_seen = {x for x in rs if x in ids}
+            rc = data.get("round_cursor_seq")
+            if rc is not None:
+                try:
+                    self._round_cursor_seq = int(rc)
+                except (TypeError, ValueError):
+                    self._round_cursor_seq = None
             self.next_seq = max([int(t.get("seq", 0)) for t in self.tasks], default=0) + 1
             ed = data.get("export_dir")
             if isinstance(ed, str) and ed.strip() and not os.environ.get("REMINDER_EXPORT_DIR"):
@@ -1902,7 +2175,9 @@ class ReminderApp:
                            "cleanup_snooze_until": self.cleanup_snooze_until,
                            "work_days": list(WORK_DAYS),
                            "work_start": fmt_hhmm(WORK_START_MIN),
-                           "work_end": fmt_hhmm(WORK_END_MIN)},
+                           "work_end": fmt_hhmm(WORK_END_MIN),
+                           "round_seen": sorted(self._round_seen),
+                           "round_cursor_seq": self._round_cursor_seq},
                           f, ensure_ascii=False, indent=1)
             os.replace(tmp, DATA_FILE)
             return True
@@ -1939,6 +2214,13 @@ class ReminderApp:
             except tk.TclError:
                 pass
             self.export_win = None
+        if self.import_win is not None:
+            try:
+                if self.import_win.winfo_exists():
+                    self.import_win.destroy()
+            except tk.TclError:
+                pass
+            self.import_win = None
         if self.data_win is not None:
             try:
                 if self.data_win.winfo_exists():
@@ -2118,6 +2400,7 @@ class ReminderApp:
         self._btn(foot, "退出", self.quit, font=self.f_tiny, pad=(7, 2), fg_key="sub").pack(side="right")
         self._btn(foot, "测试", lambda: self._trigger_reminder("test"), font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
         self._btn(foot, "导出", self._open_export, font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
+        self._btn(foot, "导入", self._open_import, font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
         self._btn(foot, "数据位置", self._open_data_dialog, font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
         self._btn(foot, "工作时段", self._open_work_dialog, font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
 
@@ -3066,9 +3349,9 @@ class ReminderApp:
         tk.Label(outer, text="选择导出文件夹" if is_export else "选择数据保存文件夹", background=p["bg"],
                   foreground=p["text"], font=self.f_title, anchor="w").pack(fill="x", padx=16, pady=(12, 4))
         desc_text = (
-            "选中的文件夹将用来保存导出的提醒文件。点路径后的下拉按钮可切换常用/最近位置，「新建文件夹」可在当前文件夹里新建；新建后自动选中，不合适可按 Delete、右键菜单或点「删除文件夹」删掉（只能删空文件夹）。"
+            "选中的文件夹将用来保存导出的提醒文件。可在整台电脑范围内选：路径框直接输入或粘贴任意路径（支持根目录、其它分区、U 盘、隐藏文件夹），按回车跳转；点路径后的下拉按钮可切换所有磁盘/挂载点与常用位置；「新建文件夹」在当前位置新建，不合适可按 Delete、右键菜单或点「删除文件夹」删掉（只能删空文件夹）。"
             if is_export else
-            "选中的文件夹将保存 reminders_data.json，当前提醒数据会立即迁过去并记住。点路径后的下拉按钮可切换常用/最近位置，「新建文件夹」可在当前文件夹里新建；新建后自动选中，不合适可按 Delete、右键菜单或点「删除文件夹」删掉（只能删空文件夹）。"
+            "选中的文件夹将保存 reminders_data.json，当前提醒数据会立即迁过去并记住。可在整台电脑范围内选：路径框直接输入或粘贴任意路径（支持根目录、其它分区、U 盘、隐藏文件夹），按回车跳转；点路径后的下拉按钮可切换所有磁盘/挂载点与常用位置；「新建文件夹」在当前位置新建，不合适可按 Delete、右键菜单或点「删除文件夹」删掉（只能删空文件夹）。"
         )
         tk.Label(outer, text=desc_text,
                   background=p["bg"], foreground=p["sub"], font=self.f_tiny, anchor="w",
@@ -3116,6 +3399,14 @@ class ReminderApp:
         up.bind("<Button-1>", lambda e: self._dc_go_up())
         up.bind("<Enter>", lambda e: up.configure(background=self.pal["border"]))
         up.bind("<Leave>", lambda e: up.configure(background=self.pal["hover"]))
+
+        self._dc_hide_btn = tk.Label(prow, text="显示隐藏", background=p["hover"],
+                                      foreground=self.pal["doing"] if self._dc_show_hidden else p["sub"],
+                                      font=self.f_tiny, padx=8, pady=3, cursor="hand2")
+        self._dc_hide_btn.pack(side="left", padx=(6, 0))
+        self._dc_hide_btn.bind("<Button-1>", lambda e: self._dc_toggle_hidden())
+        self._dc_hide_btn.bind("<Enter>", lambda e: self._dc_hide_btn.configure(background=self.pal["border"]))
+        self._dc_hide_btn.bind("<Leave>", lambda e: self._dc_hide_btn.configure(background=self.pal["hover"]))
 
         # 新建文件夹（点按钮后出现的内联输入行）
         self._dc_nf_row = tk.Frame(box, background=p["panel"])
@@ -3219,15 +3510,106 @@ class ReminderApp:
         w.lift()
         w.focus_force()
 
+    def _dc_norm_path(self, raw):
+        """把用户输入的路径整理成绝对路径：去引号、展开 ~ 与环境变量、相对路径按当前位置解析、文件路径取其所在目录。"""
+        raw = str(raw or "").strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+            raw = raw[1:-1].strip()
+        if not raw:
+            return ""
+        try:
+            raw = os.path.expandvars(os.path.expanduser(raw))
+        except Exception:
+            pass
+        if IS_WIN:
+            if re.match(r"^[A-Za-z]:$", raw):
+                raw += "\\"
+            raw = raw.replace("/", "\\")
+        if not os.path.isabs(raw):
+            base = getattr(self, "_dc_cur", None)
+            if not base or not os.path.isdir(base):
+                base = os.path.expanduser("~")
+            raw = os.path.join(base, raw)
+        try:
+            raw = os.path.abspath(raw)
+            if os.path.isfile(raw):
+                raw = os.path.dirname(raw)
+        except Exception:
+            return ""
+        return raw
+
+    def _dc_toggle_hidden(self):
+        self._dc_show_hidden = not getattr(self, "_dc_show_hidden", False)
+        btn = getattr(self, "_dc_hide_btn", None)
+        if btn is not None:
+            try:
+                btn.configure(foreground=self.pal["doing"] if self._dc_show_hidden else self.pal["sub"])
+            except tk.TclError:
+                pass
+        if self._dc_cur:
+            self._dc_load(self._dc_cur, note=("已显示隐藏文件夹" if self._dc_show_hidden else "已隐藏隐藏文件夹"))
+
+    def _fs_root_entries(self):
+        """列出整台电脑的根目录/磁盘/挂载点：Linux 根目录与 /media、/mnt 等挂载点，Windows 各盘符。"""
+        out = []
+        seen = set()
+
+        def add(label, path):
+            try:
+                if not path or not os.path.isdir(path):
+                    return
+                rp = os.path.realpath(path)
+            except Exception:
+                return
+            if rp in seen:
+                return
+            seen.add(rp)
+            out.append((label, os.path.abspath(path)))
+
+        if IS_WIN:
+            import string
+            for ch in string.ascii_uppercase:
+                root = ch + ":\\"
+                if os.path.isdir(root):
+                    add(f"{ch}: 盘", root)
+            return out
+        add("根目录 /", "/")
+        for base in ("/media", "/mnt", "/run/media", "/Volumes", "/srv", "/opt"):
+            try:
+                if not os.path.isdir(base):
+                    continue
+                for n in sorted(os.listdir(base), key=str.lower):
+                    if n.startswith("."):
+                        continue
+                    q = os.path.join(base, n)
+                    if not os.path.isdir(q):
+                        continue
+                    add(self._dc_display_path(q), q)
+                    # 例如 /media/用户名/U盘名：再向下展开一层
+                    if base in ("/media", "/run/media"):
+                        try:
+                            for n2 in sorted(os.listdir(q), key=str.lower):
+                                if n2.startswith("."):
+                                    continue
+                                q2 = os.path.join(q, n2)
+                                if os.path.isdir(q2):
+                                    add(self._dc_display_path(q2), q2)
+                        except OSError:
+                            pass
+            except OSError:
+                continue
+        return out
+
     def _dc_load(self, path, note=None, error=False):
         """加载并显示某个文件夹下的子文件夹。"""
-        path = os.path.abspath(os.path.expanduser(str(path)))
-        if not os.path.isdir(path):
+        path = self._dc_norm_path(path)
+        if not path or not os.path.isdir(path):
             self._dc_set_hint("文件夹不存在，请检查路径后重试", True)
             return False
         try:
+            show_hidden = bool(getattr(self, "_dc_show_hidden", False))
             names = [n for n in os.listdir(path)
-                     if not n.startswith(".") and os.path.isdir(os.path.join(path, n))]
+                     if (show_hidden or not n.startswith(".")) and os.path.isdir(os.path.join(path, n))]
             names.sort(key=lambda x: x.lower())
         except Exception as ex:
             self._dc_set_hint(f"打不开这个文件夹：{ex}", True)
@@ -3517,6 +3899,13 @@ class ReminderApp:
                 menu.add_command(label="   " + self._dc_display_path(h),
                                  command=lambda q=h: self._dc_load(q))
             menu.add_separator()
+        roots = self._fs_root_entries()
+        if roots:
+            menu.add_command(label="整个电脑（磁盘 / 挂载点）", state="disabled")
+            for label, rp in roots[:24]:
+                menu.add_command(label="   " + label + "    " + self._dc_display_path(rp),
+                                 command=lambda q=rp: self._dc_load(q))
+            menu.add_separator()
         menu.add_command(label="常用位置", state="disabled")
         home = os.path.expanduser("~")
 
@@ -3606,7 +3995,7 @@ class ReminderApp:
             if not self._dc_nf_row.winfo_ismapped():
                 self._dc_nf_row.pack(fill="x", padx=10, pady=(0, 8), after=self._dc_path_entry.master)
             self._dc_nf_ent.delete(0, "end")
-            self._dc_nf_ent.insert(0, "提醒数据")
+            self._dc_nf_ent.insert(0, "提醒导出" if getattr(self, "_dc_mode", "data") == "export" else "提醒数据")
             self._dc_nf_ent.focus_set()
             self._dc_nf_ent.selection_range(0, "end")
             self._dc_nf_ent.icursor("end")
@@ -3737,6 +4126,18 @@ class ReminderApp:
         self._close_dir_chooser()
 
     def _dc_confirm(self):
+        # 路径框里改过但没按回车的，也按框里的路径来
+        try:
+            typed_raw = self._dc_path_entry.get().strip()
+        except Exception:
+            typed_raw = ""
+        typed = self._dc_norm_path(typed_raw) if typed_raw else ""
+        if typed and typed != self._dc_cur:
+            if not os.path.isdir(typed):
+                self._dc_set_hint("路径框里的文件夹不存在，请检查后重试", True)
+                return "break"
+            if not self._dc_load(typed):
+                return "break"
         cur = self._dc_cur
         target = cur
         try:
@@ -4334,6 +4735,337 @@ class ReminderApp:
                 f.write("\n".join(lines).rstrip() + "\n")
         return path
 
+    # ---------- 导入 ----------
+    def _open_import(self):
+        if self.import_win is not None:
+            try:
+                if self.import_win.winfo_exists():
+                    self.import_win.lift()
+                    self.import_win.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self.import_win = None
+        if self.editing_id:
+            self._harvest_edit(self.editing_id)
+            self.save()
+        p = self.pal
+        self._import_mode = "auto"
+        self._import_mode_rows = {}
+        self.root.update_idletasks()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        W, H = min(S(452), sw - S(16)), min(S(470), sh - S(80))
+        x = self.root.winfo_rootx() + (self.win_w - W) // 2
+        y = self.root.winfo_rooty() + S(26)
+        x = max(S(8), min(x, sw - W - S(8)))
+        y = max(S(8), min(y, sh - H - S(48)))
+        w = tk.Toplevel(self.root)
+        self._apply_window_icon(w)
+        self.import_win = w
+        w.title("导入提醒")
+        w.configure(background=p["bg"])
+        w.resizable(False, False)
+        w.transient(self.root)
+        w.geometry(f"{W}x{H}+{x}+{y}")
+
+        outer = tk.Frame(w, background=p["bg"], highlightthickness=1, highlightbackground=p["border"])
+        outer.pack(fill="both", expand=True)
+
+        tk.Label(outer, text="导入提醒", background=p["bg"], foreground=p["text"],
+                  font=self.f_title, anchor="w").pack(fill="x", padx=16, pady=(12, 4))
+        tk.Label(outer,
+                  text="支持两种方式：①本应用导出的文件（Markdown / CSV / TXT，自动识别）；②纯文本，一行一条。导入的每条提醒统一为「待办中」，按原有录入顺序接着往后排。",
+                  background=p["bg"], foreground=p["sub"], font=self.f_tiny, anchor="w",
+                  justify="left", wraplength=W - S(40)).pack(fill="x", padx=16, pady=(0, 8))
+
+        mode_box = tk.Frame(outer, background=p["panel"], highlightthickness=1, highlightbackground=p["border"])
+        mode_box.pack(fill="x", padx=16, pady=(0, 8))
+        tk.Label(mode_box, text="导入方式（点选切换）", background=p["panel"], foreground=p["sub"],
+                  font=self.f_tiny, anchor="w").pack(fill="x", padx=10, pady=(6, 2))
+        mode_specs = [
+            ("auto", "自动识别（推荐）", "按文件内容判断：是导出格式就按导出格式解析，否则按纯文本一行一条"),
+            ("export", "导出格式文件（.md / .csv / .txt）", "读取「导出」生成的清单文件，只取提醒内容，状态统一记待办中"),
+            ("plain", "纯文本（一行一条）", "每行一条提醒，空行自动忽略"),
+        ]
+        for key, title, desc in mode_specs:
+            row = tk.Frame(mode_box, background=p["panel"])
+            row.pack(fill="x", padx=8, pady=(0, 4))
+            dot = tk.Label(row, text="○", background=p["panel"], foreground=p["sub"],
+                            font=self.f_small, width=2, anchor="center")
+            dot.pack(side="left", anchor="n", padx=(2, 4), pady=(1, 0))
+            txtbox = tk.Frame(row, background=p["panel"])
+            txtbox.pack(side="left", fill="x", expand=True)
+            t_lbl = tk.Label(txtbox, text=title, background=p["panel"], foreground=p["text"],
+                              font=self.f_tiny, anchor="w")
+            t_lbl.pack(fill="x")
+            d_lbl = tk.Label(txtbox, text=desc, background=p["panel"], foreground=p["sub"],
+                              font=self.f_tiny, anchor="w", justify="left", wraplength=W - S(110))
+            d_lbl.pack(fill="x")
+            self._import_mode_rows[key] = {"frame": row, "dot": dot, "txtbox": txtbox,
+                                            "title": t_lbl, "desc": d_lbl}
+            for ww in (row, dot, txtbox, t_lbl, d_lbl):
+                ww.bind("<Button-1>", lambda e, k=key: self._set_import_mode(k))
+                ww.configure(cursor="hand2")
+        self._paint_import_modes()
+
+        fbox = tk.Frame(outer, background=p["panel"], highlightthickness=1, highlightbackground=p["border"])
+        fbox.pack(fill="x", padx=16, pady=(0, 6))
+        tk.Label(fbox, text="导入文件", background=p["panel"], foreground=p["sub"],
+                  font=self.f_tiny, anchor="w").pack(anchor="w", padx=10, pady=(6, 2))
+        frow = tk.Frame(fbox, background=p["panel"])
+        frow.pack(fill="x", padx=10, pady=(0, 8))
+        self._import_path_ent = tk.Entry(frow, width=10, background=p["bg"], foreground=p["text"],
+                                          insertbackground=p["text"], relief="flat", highlightthickness=1,
+                                          highlightbackground=p["border"], highlightcolor=p["doing"],
+                                          font=self.f_tiny)
+        self._import_path_ent.pack(side="left", fill="x", expand=True, ipady=4)
+        self._import_path_ent.bind("<Return>", lambda e: (self._import_refresh_preview(), "break")[1])
+        pick = tk.Label(frow, text="选择文件…", background=p["doing"], foreground="#FFFFFF",
+                         font=self.f_tiny, padx=10, pady=3)
+        pick.pack(side="left", padx=(6, 0))
+        pick.bind("<Button-1>", lambda e: self._import_pick_file())
+
+        self._import_preview = tk.Label(outer, text="尚未选择文件；可直接在上面的输入框粘贴文件路径后按回车。",
+                                         background=p["bg"], foreground=p["sub"], font=self.f_tiny,
+                                         anchor="w", justify="left", wraplength=W - S(40))
+        self._import_preview.pack(fill="x", padx=16, pady=(0, 2))
+        self._import_hint = tk.Label(outer, text=" ", background=p["bg"], foreground=p["sub"],
+                                      font=self.f_tiny, anchor="w", justify="left", wraplength=W - S(40))
+        self._import_hint.pack(fill="x", padx=16, pady=(0, 4))
+
+        bottom = tk.Frame(outer, background=p["bg"])
+        bottom.pack(fill="x", padx=16, pady=(0, 10), side="bottom", before=outer.winfo_children()[0])
+        tpl = tk.Label(bottom, text="生成模板", background=p["hover"], foreground=p["text"],
+                        font=self.f_tiny, padx=10, pady=3)
+        tpl.pack(side="left")
+        tpl.bind("<Button-1>", lambda e: self._import_gen_templates())
+        tpl.bind("<Enter>", lambda e: tpl.configure(background=self.pal["border"]))
+        tpl.bind("<Leave>", lambda e: tpl.configure(background=self.pal["hover"]))
+        tk.Label(bottom, text="（在桌面生成两份模板）", background=p["bg"], foreground=p["sub"],
+                  font=self.f_tiny).pack(side="left", padx=(6, 0))
+        cancel = tk.Label(bottom, text="取消", background=p["bg"], foreground=p["sub"], font=self.f_tiny,
+                           padx=10, pady=2)
+        cancel.pack(side="right")
+        cancel.bind("<Button-1>", lambda e: self._close_import())
+        cancel.bind("<Enter>", lambda e: cancel.configure(foreground=self.pal["text"]))
+        cancel.bind("<Leave>", lambda e: cancel.configure(foreground=self.pal["sub"]))
+        go = tk.Label(bottom, text="开始导入", background=p["doing"], foreground="#FFFFFF",
+                       font=self.f_tiny, padx=14, pady=4)
+        go.pack(side="right", padx=(0, 6))
+        go.bind("<Button-1>", lambda e: self._import_do())
+        go.configure(cursor="hand2")
+
+        w.protocol("WM_DELETE_WINDOW", self._close_import)
+        w.bind("<Escape>", lambda e: self._close_import())
+        w.update_idletasks()
+        need_h = outer.winfo_reqheight()
+        new_h = min(sh - S(80), max(S(260), need_h))
+        if abs(new_h - H) > 2:
+            H = new_h
+            y = max(S(8), min(y, sh - H - S(48)))
+            w.geometry(f"{W}x{H}+{x}+{y}")
+        w.lift()
+        w.focus_force()
+
+    def _paint_import_modes(self):
+        p = self.pal
+        for key, item in getattr(self, "_import_mode_rows", {}).items():
+            active = key == self._import_mode
+            bg = p["doing_bg"] if active else p["panel"]
+            try:
+                item["frame"].configure(background=bg)
+                item["txtbox"].configure(background=bg)
+                item["dot"].configure(background=bg, text="●" if active else "○",
+                                      foreground=p["doing"] if active else p["sub"])
+                item["title"].configure(background=bg, foreground=p["doing"] if active else p["text"])
+                item["desc"].configure(background=bg)
+            except tk.TclError:
+                pass
+
+    def _set_import_mode(self, key):
+        self._import_mode = key
+        self._paint_import_modes()
+        self._set_import_hint(" ")
+        if self._import_path_ent is not None:
+            try:
+                if self._import_path_ent.get().strip():
+                    self._import_refresh_preview()
+            except tk.TclError:
+                pass
+
+    def _import_pick_file(self):
+        init = os.path.join(desktop_dir(), "")
+        if not os.path.isdir(init):
+            init = os.path.expanduser("~")
+        try:
+            path = filedialog.askopenfilename(
+                parent=self.import_win, title="选择要导入的文件", initialdir=init,
+                filetypes=[("支持的导入文件", "*.txt *.csv *.md"), ("纯文本", "*.txt"),
+                           ("CSV 表格", "*.csv"), ("Markdown 文档", "*.md"), ("所有文件", "*.*")])
+        except Exception:
+            path = ""
+        if not path:
+            return
+        try:
+            self._import_path_ent.delete(0, "end")
+            self._import_path_ent.insert(0, path)
+        except tk.TclError:
+            return
+        self._set_import_hint(" ")
+        self._import_refresh_preview()
+
+    def _import_refresh_preview(self):
+        """解析输入框里的文件并在预览行显示识别结果；返回 (items, fmt) 或 None。"""
+        try:
+            path = self._import_path_ent.get().strip().strip('"').strip("'")
+        except Exception:
+            path = ""
+        if not path:
+            self._set_import_preview("尚未选择文件；可直接在上面的输入框粘贴文件路径后按回车。")
+            return None
+        if not os.path.isfile(path):
+            self._set_import_preview("找不到这个文件，请检查路径或点「选择文件…」重新选择。", True)
+            return None
+        try:
+            text = read_import_file(path)
+            items, fmt = parse_import_content(text, self._import_mode, os.path.basename(path))
+        except ValueError as ex:
+            self._set_import_preview(str(ex), True)
+            return None
+        except Exception as ex:
+            self._set_import_preview(f"读取失败：{ex}", True)
+            return None
+        self._set_import_preview(f"识别为：{fmt} · 共 {len(items)} 条；导入后状态均为「待办中」。")
+        return items, fmt
+
+    def _import_gen_templates(self):
+        try:
+            paths = write_import_templates()
+        except Exception as ex:
+            self._set_import_hint(f"生成模板失败：{ex}", True)
+            self._toast(f"生成模板失败：{ex}", 4000)
+            return
+        names = "、".join(os.path.basename(q) for q in paths)
+        self._set_import_hint("已生成到桌面：" + names + "（填好内容后用「选择文件…」选它即可，模板里的示例行可改可删）")
+        self._toast(f"模板已生成到桌面：{names}", 5000)
+
+    def _import_do(self):
+        try:
+            raw = self._import_path_ent.get().strip()
+        except Exception:
+            raw = ""
+        path = raw.strip('"').strip("'")
+        if not path:
+            self._set_import_hint("请先选择要导入的文件，或点「生成模板」在桌面生成一份。", True)
+            return
+        if not os.path.isfile(path):
+            self._set_import_hint("找不到这个文件，请检查路径后重试。", True)
+            return
+        try:
+            text = read_import_file(path)
+            items, fmt = parse_import_content(text, self._import_mode, os.path.basename(path))
+        except ValueError as ex:
+            self._set_import_hint(str(ex), True)
+            return
+        except Exception as ex:
+            self._set_import_hint(f"读取失败：{ex}", True)
+            return
+        n = self._import_texts(items)
+        if n <= 0:
+            self._set_import_hint("文件里没有可导入的提醒内容。", True)
+            return
+        self._close_import()
+        self._toast(f"已导入 {n} 条提醒（均为待办中，识别为 {fmt}）", 5000)
+
+    def _import_texts(self, items):
+        """把解析好的提醒文本追加到清单，全部记为待办中；返回实际导入条数。"""
+        clean = []
+        for x in items:
+            t = str(x).strip()
+            if t:
+                clean.append(t)
+        if not clean:
+            return 0
+        if self.editing_id:
+            try:
+                self._harvest_edit(self.editing_id)
+            except Exception:
+                pass
+        if getattr(self, "ime", None) is not None:
+            self.ime.reset()
+        self._close_cleanup_if_open()
+        date = now_date()
+        ts = now_str()
+        for text in clean:
+            self.tasks.append({
+                "id": uuid4().hex[:8],
+                "text": text,
+                "status": "todo",
+                "seq": self.next_seq,
+                "input_date": date,
+                "created": ts,
+                "updated": ts,
+                "deadline": deadline_to_str(parse_deadline(text)),
+            })
+            self.next_seq += 1
+        self.save()
+        self._render_tasks()
+        try:
+            self.canvas.yview_moveto(1.0)
+        except tk.TclError:
+            pass
+        runtime_log(f"导入 {len(clean)} 条提醒（均为待办中）")
+        return len(clean)
+
+    def _import_autofit(self):
+        """提示/预览文字换行变多行时，自动调整导入窗高度，避免底部按钮或提示被裁掉。"""
+        w = self.import_win
+        if w is None:
+            return
+        try:
+            if not w.winfo_exists():
+                return
+            w.update_idletasks()
+            outer = w.winfo_children()[0]
+            need = outer.winfo_reqheight()
+            cur_w, cur_h = w.winfo_width(), w.winfo_height()
+            sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+            new_h = min(sh - S(80), max(S(260), need))
+            if abs(new_h - cur_h) > 2:
+                x, y = w.winfo_x(), w.winfo_y()
+                if y + new_h > sh - S(48):
+                    y = max(S(8), sh - new_h - S(48))
+                w.geometry(f"{cur_w}x{new_h}+{x}+{y}")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _set_import_preview(self, msg, error=False):
+        try:
+            self._import_preview.configure(text=msg, foreground="#E5484D" if error else self.pal["sub"])
+            self._import_autofit()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _set_import_hint(self, msg, error=False):
+        try:
+            self._import_hint.configure(text=msg, foreground="#E5484D" if error else self.pal["sub"])
+            self._import_autofit()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _close_import(self):
+        if self.import_win is not None:
+            try:
+                if self.import_win.winfo_exists():
+                    self.import_win.destroy()
+            except tk.TclError:
+                pass
+        self.import_win = None
+        self._import_mode_rows = {}
+        self._import_path_ent = None
+        self._import_hint = None
+        self._import_preview = None
+
     def _sync_theme_counters(self):
         total = len(self.tasks)
         n_todo = sum(1 for t in self.tasks if t["status"] == "todo")
@@ -4457,10 +5189,13 @@ class ReminderApp:
 
         未被处理（没点、没改状态）的提醒留在清单里，等这一轮全部走完后的下一轮再提醒，
         本轮内不会插队重复；新录入的提醒按录入顺序加入本轮后半段（若已过其序号位置）或下一轮。
+        轮次进度（_round_seen / _round_cursor_seq）随数据文件保存，重启后接着走，不从头重演。
         """
         saved = None
         if peek:
             saved = (set(self._round_seen), self._round_cursor_seq, self.remind_cursor)
+        all_ids = {t.get("id") for t in self.tasks}
+        self._round_seen = {x for x in self._round_seen if x in all_ids}
         active = [t for t in sorted(self.tasks, key=lambda t: t.get("seq", 0))
                   if t["status"] != "done"]
         if not active:
@@ -4473,6 +5208,7 @@ class ReminderApp:
             self._round_seen = set()
             self._round_cursor_seq = None
             pending = active
+            runtime_log("本轮全部提醒过一遍，进入下一轮（未处理的按顺序重新排队）")
         cursor = self._round_cursor_seq
         pick = None
         if cursor is not None:
@@ -4485,6 +5221,7 @@ class ReminderApp:
                 self._round_seen = set()
                 self._round_cursor_seq = None
                 pending = active
+                runtime_log("本轮后面没有待闪条目了，进入下一轮")
             pick = pending[0]
         need_sound = self._needs_due_sound(pick, now_dt)
         if saved is not None:
@@ -4493,25 +5230,40 @@ class ReminderApp:
             self.remind_cursor = pick["id"]
             self._round_cursor_seq = int(pick.get("seq", 0))
             self._round_seen.add(pick["id"])
+            runtime_log("选中第 %s 条 seq=%s（本轮已闪 %d 条）" % (
+                pick.get("seq"), pick.get("seq"), len(self._round_seen)))
+            try:
+                self.save()
+            except Exception:
+                pass
         return pick, need_sound
 
     def _trigger_reminder(self, source="slot", slot_key_value=None):
         now_dt = datetime.datetime.now()
+        now_ts = now_dt.timestamp()
         sk = slot_key_value or slot_key(now_dt)
         # 每个 10 分钟时段全系统只闪一条：本进程或别的副本/重启前已为本时段闪过，直接不再弹
         if source == "slot" and sk == self._slot_flash_key:
             return
+        # 硬间隔兜底：距上一次真正弹出不足 3 分钟，不管什么原因都不再弹第二条
+        if source == "slot" and self._last_flash_ts and 0 <= now_ts - self._last_flash_ts < FLASH_MIN_GAP_SEC:
+            runtime_log("跳过时段 %s：距上次闪烁仅 %.0f 秒（不足 %d 秒硬间隔）" % (
+                sk, now_ts - self._last_flash_ts, FLASH_MIN_GAP_SEC))
+            self._slot_flash_key = sk
+            return
         # 上一轮闪烁若还没收（极少见：系统睡眠让 60 秒定时器延后或上一时段没收），先结束它并释放锁
         if self.flashing or (self.flash_win is not None and self.flash_win.winfo_exists()):
-            self._stop_flash()
+            self._stop_flash("被新提醒替换")
         # 同一时刻只允许一条闪烁条：抢全局互斥锁，抢不到说明另一个实例正在闪，本次放弃
         if not try_acquire_flash_lock():
+            runtime_log("跳过时段 %s：全局闪烁锁被占用（有别的实例正在闪）" % sk)
             return
         if source == "slot":
-            # 全局时段认领：其他副本或重启前已经为这个时段闪过，就不再弹第二条
-            if not claim_flash_slot(sk):
+            # 全局时段认领：其他副本或重启前已经为这个时段闪过（或距上次闪烁太近），就不再弹第二条
+            if not claim_flash_slot(sk, now_ts):
                 self._slot_flash_key = sk
                 release_flash_lock()
+                runtime_log("跳过时段 %s：全局认领未通过（本时段已闪过，或距上次闪烁不足硬间隔）" % sk)
                 return
             self._slot_flash_key = sk
         p = self.pal
@@ -4655,7 +5407,7 @@ class ReminderApp:
                 w.bind(seq, flash_wheel)
 
         def close_only(e):
-            self._stop_flash()
+            self._stop_flash("点 × 关闭")
             return "break"
 
         close.bind("<Button-1>", close_only)
@@ -4674,7 +5426,15 @@ class ReminderApp:
 
         self._paint_flash(self._flash_phase)
         fw.after(520, self._flash_tick)
-        self._flash_stop_job = self.root.after(FLASH_AUTO_STOP_MS, self._stop_flash)
+        self._flash_stop_job = self.root.after(
+            FLASH_AUTO_STOP_MS, lambda: self._stop_flash("满 60 秒无人处理，自动停止"))
+        if source == "slot":
+            self._last_flash_ts = time.time()
+        runtime_log("弹出闪烁：时段=%s 第 %s 条 id=%s%s" % (
+            sk if source == "slot" else "测试",
+            task.get("seq") if task else "-",
+            task.get("id") if task else "-",
+            "（测试，不占轮次）" if source == "test" else ""))
 
     # ---------- 已完成提醒满 1 天：提示导出备份并可在应用内删除 ----------
     @staticmethod
@@ -4989,7 +5749,9 @@ class ReminderApp:
                 pass
             self._flash_stop_job = None
 
-    def _stop_flash(self):
+    def _stop_flash(self, reason=""):
+        was_showing = bool(self.flashing or (self.flash_win is not None))
+        tid = self.flash_task_id
         self.flashing = False
         self._cancel_flash_stop()
         release_flash_lock()
@@ -5004,11 +5766,13 @@ class ReminderApp:
         self.flash_task_id = None
         self._flash_canvas = None
         self._flash_overflow = False
+        if was_showing:
+            runtime_log("闪烁结束（%s）%s" % (reason or "关闭", ("id=%s" % tid) if tid else ""))
 
     def _on_flash_click(self, e=None):
         """点击闪烁条：只显示这一条提醒的内容；点“更多”才展开全部。"""
         tid = self.flash_task_id
-        self._stop_flash()
+        self._stop_flash("点击查看单条")
         if tid and self._find_task(tid) is not None:
             self._open_single(tid)
         else:
@@ -5261,8 +6025,126 @@ class ReminderApp:
         self.root.after(9200, lambda: self._on_flash_click(None))
 
 
+def _parse_tasklist_output(raw):
+    """解析 tasklist /FO CSV /NH 的输出（bytes），返回 [(映像名, pid), ...]。"""
+    out = []
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("gb18030", "ignore")
+        except Exception:
+            text = raw.decode("latin-1", "ignore")
+    else:
+        text = raw or ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith('"'):
+            continue
+        try:
+            parts = next(csv.reader([line]))
+        except Exception:
+            continue
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[1].strip())
+        except ValueError:
+            continue
+        out.append((parts[0], pid))
+    return out
+
+
+def _same_app_pids():
+    """找本机正在运行的本程序其他进程（含旧版本残留），返回 [pid...]。"""
+    me = os.getpid()
+    out = []
+    if IS_WIN:
+        # Windows：用系统自带 tasklist 列出全部进程，按映像名识别本程序，
+        # 不受 32/64 位限制（Win7 也自带），避免旧版本残留进程与新版本各弹各的提醒
+        try:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            res = subprocess.run(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                startupinfo=si, creationflags=0x08000000, timeout=8,
+            )
+            raw = res.stdout or b""
+        except Exception:
+            return out
+        for name, pid in _parse_tasklist_output(raw):
+            if pid == me:
+                continue
+            low = name.lower()
+            base = os.path.splitext(low)[0]
+            if "desktopreminder" in base or "desktop_reminder" in base or "桌面提醒" in name:
+                out.append(pid)
+        return out
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return out
+    try:
+        self_real = os.path.realpath(__file__)
+    except Exception:
+        self_real = ""
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == me:
+            continue
+        try:
+            with open("/proc/%s/cmdline" % name, "rb") as f:
+                raw = f.read()
+            args = [x.decode("utf-8", "ignore") for x in raw.split(b"\x00") if x]
+            if not args:
+                continue
+            joined = " ".join(args)
+            if not (self_real in joined or "桌面提醒工具.py" in joined or "desktop_reminder.py" in joined):
+                continue
+            try:
+                exe = os.path.basename(os.path.realpath("/proc/%s/exe" % name))
+            except OSError:
+                exe = ""
+            low = exe.lower()
+            if not ("python" in low or "desktopreminder" in low or "desktop_reminder" in low
+                    or "桌面提醒" in exe):
+                continue
+            out.append(pid)
+        except OSError:
+            continue
+    return out
+
+
+def _terminate_other_instances():
+    """启动前清掉旧版本/残留的同程序进程：旧版本不认时段认领，留着会和新进程各自弹提醒造成连弹。"""
+    pids = _same_app_pids()
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    for _ in range(15):
+        if not any(_pid_is_alive(p) for p in pids):
+            break
+        time.sleep(0.1)
+    kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+    for pid in pids:
+        if _pid_is_alive(pid):
+            try:
+                os.kill(pid, kill_sig)
+            except OSError:
+                pass
+    time.sleep(0.15)
+    runtime_log("启动时清理旧实例：pid=%s" % ",".join(str(p) for p in pids))
+
+
 def main():
     if not os.environ.get("REMINDER_TEST"):
+        # 先清掉旧的/残留的同程序进程，保证全系统只有一个实例按新规则跑
+        _terminate_other_instances()
         if wake_existing():
             print("已有实例在运行，已唤起它的窗口。")
             return
@@ -5274,6 +6156,7 @@ def main():
                 time.sleep(0.25)
             print("已有实例在运行，已唤起它的窗口。")
             return
+        runtime_log("启动 v1.5.0：本实例 pid=%d" % os.getpid())
     ReminderApp()
 
 
