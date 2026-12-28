@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-桌面提醒工具（v1.1）
+桌面提醒工具（v1.3.1 · Windows 免安装版）
 
 功能：
-- 一条条录入提醒内容，不限条数、不限字数；每条自动记录输入日期，导出时单列保存
+- 一条条录入提醒内容，不限条数（无上限）、不限字数；每条自动记录输入日期，导出时单列保存
 - 所有运行文件集中在同一文件夹，整个文件夹可复制到其他位置直接使用
 - 三种状态：待办中 / 办理中 / 已完成，不同颜色标注
 - 工作日工作时段（默认周一至周五 8:30—17:00，可在“工作时段”里自主设置工作日和起止时间）
-  每 10 分钟逐条轮流闪烁提醒，每条按序号使用不同颜色；未完成才提醒
+  每 10 分钟只闪烁提醒一条内容（全系统同一时段只闪一条，多副本/重启/时钟校准也不会连弹），
+  按录入顺序逐条轮流，每条按序号使用不同颜色；未完成才提醒
+- 一轮内每条未完成提醒只闪一次：该条 60 秒内没被处理就自动停止闪烁，到下一个 10 分钟时段闪下一条；
+  没处理的内容留在清单里，等这一轮全部走完后的下一轮再提醒，本轮内不插队重复
+- 提醒内容和编辑内容默认全部保存：停止输入约 1.2 秒自动写回并落盘，编辑框失焦、隐藏主窗、退出前也会保存；
+  取消编辑回滚到原文
+- 已完成提醒满 1 天后弹窗提示：可【导出备份】（写出“已完成提醒备份_时间戳.txt”，含完成时间）、
+  【在应用内删除】（确认后仅删这些满 1 天的已完成条目）、【稍后再说】（24 小时后再提示）
 - 内容里写了时间要求（如“今天下午3点前”“18:00”“周五前”“下班前”）时，
   离截止时间越近闪烁颜色越亮；截止前最后一次提醒会播放系统提示音
 - 闪烁条点击后只显示这一条提醒内容，点“更多”再展开全部提醒列表
@@ -18,8 +25,8 @@
 - 数据保存位置可自定义：运行期间可在“数据位置”里随时更改文件夹，选择文件夹时路径后可直接“新建文件夹”，立即迁移并记住
 - 提醒内容支持一键清除全部（点清单上方“一键清除”，确认后清空并保存）
 
-运行：python3 "桌面提醒工具 v1.0.py"
-数据文件：默认同目录 reminders_data.json，可在程序内改到任意文件夹
+运行：python3 "桌面提醒工具.py"
+数据文件：默认同目录 reminders_data.json，可在程序内改到任意文件夹（含全部条数与编辑内容）
 """
 
 import csv
@@ -109,6 +116,134 @@ DEFAULT_EXPORT_DIR = _default_export_dir()
 # 单实例套接字按程序所在文件夹区分：复制出去的副本可独立运行、互不干扰
 _APP_TAG = hashlib.md5(BASE_DIR.encode("utf-8")).hexdigest()[:8]
 SOCK_PATH = os.path.join(tempfile.gettempdir(), f"desktop_reminder_v1_{_APP_TAG}.sock")
+IPC_PORT_PATH = os.path.join(tempfile.gettempdir(), f"desktop_reminder_v1_{_APP_TAG}.port")
+INSTANCE_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"desktop_reminder_v1_{_APP_TAG}.pid")
+_instance_lock_fd = None
+
+
+def _win_query_process(pid):
+    """Windows 下查询进程是否存活及其可执行文件名；返回 (alive, image_basename)。
+
+    注意：Windows 的 os.kill(pid, 0) 不是“探测”，会真的去结束进程，绝对不能用。
+    """
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                               wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h:
+        # 拒绝访问（错误码 5）说明进程存在，只是权限不够读详情
+        return (k32.GetLastError() == 5, "")
+    try:
+        code = wintypes.DWORD(0)
+        if not k32.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != STILL_ACTIVE:
+            return (False, "")
+        buf = ctypes.create_unicode_buffer(1024)
+        n = wintypes.DWORD(1024)
+        image = ""
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+            image = os.path.basename(buf.value)
+        return (True, image)
+    finally:
+        k32.CloseHandle(h)
+
+
+def _pid_is_alive(pid):
+    """判断 pid 对应的进程是否还在（跨平台安全实现）。"""
+    if not pid or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if IS_WIN:
+        try:
+            return _win_query_process(pid)[0]
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def acquire_instance_lock():
+    """本文件夹的实例锁：防止同时双击/开机自启抢跑，同时跑出多个副本各自弹提醒。"""
+    global _instance_lock_fd
+    for _ in range(3):
+        try:
+            fd = os.open(INSTANCE_LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            pid = None
+            try:
+                with open(INSTANCE_LOCK_PATH, "r", encoding="utf-8") as f:
+                    pid = int((f.read() or "0").strip() or 0)
+            except (OSError, ValueError):
+                pid = None
+            alive = _pid_is_alive(pid)
+            if alive and IS_WIN and pid != os.getpid():
+                # 核对可执行文件名，避免 pid 被别的程序复用时误判为本程序在运行
+                try:
+                    image = _win_query_process(pid)[1].lower()
+                    if image and not any(k in image for k in (
+                            "desktop_reminder", "desktopreminder", "python", "桌面提醒工具")):
+                        alive = False
+                except Exception:
+                    pass
+            # Linux 下再核对一下命令行，避免 pid 被别的程序复用时误判
+            if alive and not IS_WIN and pid != os.getpid():
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        cmd = f.read().decode("utf-8", "ignore")
+                    if cmd and os.path.basename(os.path.realpath(__file__)) not in cmd \
+                            and "桌面提醒工具" not in cmd:
+                        alive = False
+                except OSError:
+                    pass
+            if alive:
+                return False
+            try:
+                os.unlink(INSTANCE_LOCK_PATH)
+            except OSError:
+                time.sleep(0.1)
+                continue
+            continue
+        except OSError:
+            return True   # 实在建不了锁文件也不阻塞启动（全局闪烁互斥/时段认领仍在）
+        try:
+            os.write(fd, str(os.getpid()).encode("utf-8"))
+        except OSError:
+            pass
+        _instance_lock_fd = fd
+        return True
+    return False
+
+
+def release_instance_lock():
+    global _instance_lock_fd
+    fd = _instance_lock_fd
+    _instance_lock_fd = None
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        with open(INSTANCE_LOCK_PATH, "r", encoding="utf-8") as f:
+            pid = int((f.read() or "0").strip() or 0)
+        if pid == os.getpid():
+            os.unlink(INSTANCE_LOCK_PATH)
+    except (OSError, ValueError):
+        pass
 
 # ---- 跨平台与显示适配 ----
 IS_WIN = sys.platform.startswith("win")
@@ -185,7 +320,10 @@ WORK_START_MIN = DEFAULT_WORK_START_MIN
 WORK_END_MIN = DEFAULT_WORK_END_MIN
 DUE_SOUND_WINDOW_SEC = 10 * 60  # 截止前最后一次提醒（10 分钟内到期）响系统提示音
 URGENCY_WINDOW_SEC = 4 * 3600   # 距截止 4 小时开始逐渐变亮，到期/超时最亮
-FLASH_AUTO_STOP_MS = 60000      # 一次闪烁最长持续 60 秒（点击或关闭会提前结束）
+FLASH_AUTO_STOP_MS = 60000      # 一次闪烁最长持续 60 秒（点击或关闭会提前结束），到点自动收起，不影响下一条
+CLEANUP_AFTER_SEC = 24 * 3600      # 已完成提醒满 1 天后提示导出备份并可在应用内删除
+CLEANUP_SNOOZE_SEC = 24 * 3600     # 点“稍后再说”后隔 24 小时再提示
+CLEANUP_RECHECK_SEC = 30           # 清理检查的节流间隔（秒）
 
 # 每条提醒的专属颜色（按录入序号轮流分配，互不相同）
 TASK_PALETTE = [
@@ -599,7 +737,116 @@ def build_palette(dark, accent=None):
 
 # ---- 全局闪烁互斥：多个副本同时运行时，同一时刻屏幕上只保留一条闪烁条 ----
 FLASH_LOCK_PATH = os.path.join(tempfile.gettempdir(), "desktop_reminder_flash_global.lock")
+FLASH_SLOT_MARK_PATH = os.path.join(tempfile.gettempdir(), "desktop_reminder_flash_slot.txt")
 _flash_lock_fd = None
+
+
+def _claim_flash_slot_win(key):
+    """Windows 版时段认领：独立锁文件做互斥，标记文件整份原子替换。
+
+    不在加锁区间里截断被锁文件（Windows 上锁定字节区间内截断会失败），也更抗断电写坏。
+    """
+    import msvcrt
+    lock_fd = None
+    try:
+        lock_fd = os.open(FLASH_SLOT_MARK_PATH + ".lock", os.O_CREAT | os.O_RDWR, 0o666)
+        if os.fstat(lock_fd).st_size == 0:
+            os.write(lock_fd, b" ")
+        os.lseek(lock_fd, 0, os.SEEK_SET)
+        msvcrt.locking(lock_fd, msvcrt.LK_LOCK, 1)
+        try:
+            raw = ""
+            if os.path.exists(FLASH_SLOT_MARK_PATH):
+                with open(FLASH_SLOT_MARK_PATH, "r", encoding="utf-8", errors="ignore") as f:
+                    raw = f.read()
+            keys = [x.strip() for x in raw.splitlines() if x.strip()]
+            if key in keys:
+                return False
+            keys.append(key)
+            keys = keys[-400:]
+            tmp = FLASH_SLOT_MARK_PATH + ".%d.tmp" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("\n".join(keys))
+            for _ in range(5):
+                try:
+                    os.replace(tmp, FLASH_SLOT_MARK_PATH)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            return True
+        finally:
+            try:
+                os.lseek(lock_fd, 0, os.SEEK_SET)
+                msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+    except OSError:
+        return True   # 写不了标记也不阻塞提醒（仍然有进程内 _slot_flash_key 兜底）
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+
+def claim_flash_slot(key):
+    """全局“每个 10 分钟时段只闪一条”认领：本时段已被任一实例闪过则返回 False。
+
+    标记写在系统临时目录的 FLASH_SLOT_MARK_PATH 里，记录最近 400 个已闪时段的 key；
+    多个副本、重启后补查、时钟回拨/校准造成的重复触发，都不会在同一时段再弹第二条。
+    """
+    if IS_WIN:
+        return _claim_flash_slot_win(key)
+    try:
+        fd = os.open(FLASH_SLOT_MARK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
+    except OSError:
+        return True
+    locked = False
+    try:
+        if IS_WIN:
+            import msvcrt
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b" ")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                locked = True
+            except OSError:
+                pass
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 8192).decode("utf-8", "ignore").strip()
+        keys = [x.strip() for x in raw.splitlines() if x.strip()]
+        if key in keys:
+            return False
+        keys.append(key)
+        keys = keys[-400:]
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, "\n".join(keys).encode("utf-8"))
+        return True
+    except OSError:
+        return True
+    finally:
+        if locked:
+            try:
+                if IS_WIN:
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def try_acquire_flash_lock():
@@ -608,7 +855,13 @@ def try_acquire_flash_lock():
     fd = None
     try:
         if IS_WIN:
-            fd = os.open(FLASH_LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            # Windows 用字节锁：进程崩溃或被杀时系统自动释放，不会像 O_EXCL 锁文件那样把后续提醒永久卡死
+            import msvcrt
+            fd = os.open(FLASH_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b" ")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
             fd = os.open(FLASH_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
@@ -631,11 +884,13 @@ def release_flash_lock():
         _flash_lock_fd = None
         try:
             if IS_WIN:
-                os.close(fd)
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
                 try:
-                    os.unlink(FLASH_LOCK_PATH)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
                 except OSError:
                     pass
+                os.close(fd)
             else:
                 import fcntl
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -647,13 +902,25 @@ def release_flash_lock():
 def wake_existing():
     """已有实例在跑：通知它显示窗口，本进程直接退出。"""
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(0.4)
-        s.connect(SOCK_PATH)
+        if IS_WIN:
+            # Windows 7 没有 AF_UNIX 套接字，改用本机回环 TCP，端口号由已运行实例写入 IPC_PORT_PATH
+            if not os.path.exists(IPC_PORT_PATH):
+                return False
+            with open(IPC_PORT_PATH, "r", encoding="utf-8") as f:
+                port = int((f.read() or "0").strip() or 0)
+            if port <= 0:
+                return False
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(0.4)
+            s.connect(("127.0.0.1", port))
+        else:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(0.4)
+            s.connect(SOCK_PATH)
         s.sendall(b"show\n")
         s.close()
         return True
-    except OSError:
+    except Exception:
         return False
 
 
@@ -776,11 +1043,10 @@ def is_work_time(dt):
 
 
 def should_remind_slot(now_dt, last_key):
-    """工作日工作时段内从开始时间起每 10 分钟触发一次。返回 (是否提醒, 新的 last_key)。"""
+    """工作日工作时段内每 10 分钟触发一次（每跨入一个 10 分钟时段就提醒一条）。
+    返回 (是否提醒, 新的 last_key)。即使轮询错过整点那一秒也能在下一个周期内补上，
+    长时间休眠后醒来也只补一条，不会一次连弹多条。"""
     if not is_work_time(now_dt):
-        return False, last_key
-    day_min = now_dt.hour * 60 + now_dt.minute
-    if (day_min - WORK_START_MIN) % REMIND_EVERY_MIN != 0:
         return False, last_key
     key = slot_key(now_dt)
     if key != last_key:
@@ -1431,7 +1697,10 @@ class ReminderApp:
         self._popup_canvas = None     # 详情窗正文滚动区
         self._popup_overflow = False  # 详情窗正文是否处于可滚动状态
         self.last_slot_key = slot_key(datetime.datetime.now())
+        self._slot_flash_key = None   # 本进程已为哪个 10 分钟时段闪过（防同时段重复弹）
         self.remind_cursor = None     # 上次提醒过的提醒 id，用于逐条轮换
+        self._round_seen = set()      # 本轮已提醒过的提醒 id（本轮内不再重复，未处理的下轮再来）
+        self._round_cursor_seq = None # 本轮上次提醒的录入序号（保持按录入顺序往后走）
         self._sound_done = set()      # 已播放过“结束前提醒音”的 (id, deadline)
         self._dl_labels = {}          # 卡片上的截止小字 {tid: (label, deadline)}
         self._tw = []        # 常驻控件配色登记 (widget, {opt: key})
@@ -1448,6 +1717,11 @@ class ReminderApp:
         self.data_win = None      # 数据保存位置弹窗
         self._data_path_lbl = None
         self._data_hint = None
+        self.cleanup_win = None   # “已完成提醒已满 1 天”提示窗
+        self.cleanup_snooze_until = 0.0   # 清理提示的“稍后再提示”截止时间戳
+        self._cleanup_next_check = 0.0    # 清理检查节流时间戳
+        self._edit_save_job = None        # 编辑内容自动保存的防抖定时器
+        self._edit_orig = None            # 进入编辑时的原始内容（取消时回滚）
         self.work_win = None      # 工作日期与时间弹窗
         self._work_btns = {}
         self._work_start_ent = None
@@ -1580,6 +1854,24 @@ class ReminderApp:
             for t in self.tasks:
                 t.setdefault("deadline", None)
                 t["input_date"] = task_input_date(t)
+                # 已完成提醒记录完成时间（旧数据没有 done_at 时按 updated/created 推算）
+                if t.get("status") == "done":
+                    if not t.get("done_at"):
+                        for _k in ("updated", "created"):
+                            _v = str(t.get(_k) or "").strip()
+                            try:
+                                datetime.datetime.strptime(_v[:19], "%Y-%m-%d %H:%M:%S")
+                                t["done_at"] = _v[:19]
+                                break
+                            except Exception:
+                                continue
+                        else:
+                            t["done_at"] = now_str()
+                else:
+                    t.pop("done_at", None)
+            _snz = data.get("cleanup_snooze_until")
+            if isinstance(_snz, (int, float)):
+                self.cleanup_snooze_until = float(_snz)
             pos = data.get("pos")
             if isinstance(pos, list) and len(pos) == 2:
                 self.win_x, self.win_y = int(pos[0]), int(pos[1])
@@ -1603,9 +1895,11 @@ class ReminderApp:
     def save(self):
         tmp = DATA_FILE + ".tmp"
         try:
+            os.makedirs(os.path.dirname(DATA_FILE) or ".", exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"tasks": self.tasks, "pos": [self.win_x, self.win_y],
                            "export_dir": self.export_dir,
+                           "cleanup_snooze_until": self.cleanup_snooze_until,
                            "work_days": list(WORK_DAYS),
                            "work_start": fmt_hhmm(WORK_START_MIN),
                            "work_end": fmt_hhmm(WORK_END_MIN)},
@@ -1666,6 +1960,13 @@ class ReminderApp:
             except tk.TclError:
                 pass
             self.work_win = None
+        if self.cleanup_win is not None:
+            try:
+                if self.cleanup_win.winfo_exists():
+                    self.cleanup_win.destroy()
+            except tk.TclError:
+                pass
+            self.cleanup_win = None
         if self.popup_win is not None:
             self._close_popup()
         self._refresh_flash_spec()
@@ -1947,21 +2248,31 @@ class ReminderApp:
     def _set_status(self, tid, status):
         """把指定任务直接设为某个状态（单条提醒窗里的状态选择按钮用）。"""
         self._harvest_edit(tid)
+        self._close_cleanup_if_open()
         for t in self.tasks:
             if t["id"] == tid:
                 if t["status"] != status:
                     t["status"] = status
                     t["updated"] = now_str()
+                    if status == "done":
+                        t["done_at"] = now_str()
+                    else:
+                        t.pop("done_at", None)
                 break
         self.save()
         self._render_tasks()
 
     def _cycle_status(self, tid):
         self._harvest_edit(tid)
+        self._close_cleanup_if_open()
         for t in self.tasks:
             if t["id"] == tid:
                 t["status"] = STATUS_ORDER[(STATUS_ORDER.index(t["status"]) + 1) % 3]
                 t["updated"] = now_str()
+                if t["status"] == "done":
+                    t["done_at"] = now_str()
+                else:
+                    t.pop("done_at", None)
                 break
         self.save()
         self._render_tasks()
@@ -1970,6 +2281,9 @@ class ReminderApp:
         if self.editing_id == tid:
             self.editing_id = None
             self.edit_txt = None
+            self._edit_orig = None
+            self._cancel_edit_job()
+        self._close_cleanup_if_open()
         self.tasks = [t for t in self.tasks if t["id"] != tid]
         self.save()
         self._render_tasks()
@@ -1992,22 +2306,28 @@ class ReminderApp:
             return
         self._stop_flash()
         self._close_popup()
+        self._close_cleanup_if_open()
         self.editing_id = None
         self.edit_txt = None
+        self._edit_orig = None
+        self._cancel_edit_job()
         self.tasks = []
         self.next_seq = 1
         self._sound_done.clear()
         self.remind_cursor = None
+        self._round_seen = set()
+        self._round_cursor_seq = None
         self.save()
         self._render_tasks()
         self._toast(f"已清除全部 {n} 条提醒内容", 3000)
 
     # ---------- 修改提醒内容 ----------
-    def _harvest_edit(self, tid):
+    def _harvest_edit(self, tid, reset_ime=True):
         """该条正在编辑时，把编辑框里当前的文字收回任务（不重绘）。"""
         if self.editing_id != tid or self.edit_txt is None:
             return
-        self.ime.reset()
+        if reset_ime:
+            self.ime.reset()
         try:
             if self.edit_txt.winfo_exists():
                 val = self.edit_txt.get("1.0", "end-1c").strip()
@@ -2021,6 +2341,43 @@ class ReminderApp:
         except tk.TclError:
             pass
 
+    def _cancel_edit_job(self):
+        if self._edit_save_job is not None:
+            try:
+                self.root.after_cancel(self._edit_save_job)
+            except Exception:
+                pass
+            self._edit_save_job = None
+
+    def _schedule_edit_autosave(self, tid):
+        """停止输入约 1.2 秒后自动把编辑内容写回提醒并保存到数据文件。"""
+        self._cancel_edit_job()
+        self._edit_save_job = self.root.after(1200, lambda: self._autosave_edit(tid))
+
+    def _autosave_edit(self, tid):
+        self._edit_save_job = None
+        if self.editing_id != tid or self.edit_txt is None:
+            return
+        try:
+            if not self.edit_txt.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self._harvest_edit(tid, reset_ime=False)
+        self.save()
+
+    def _on_edit_focus_out(self, tid, widget):
+        """编辑框失焦（点到别处/切到别的窗口）时立即收回文字并保存，避免内容丢失。"""
+        if self.editing_id != tid or self.edit_txt is not widget:
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self._harvest_edit(tid)
+        self.save()
+
     def _start_edit(self, tid):
         if self.editing_id == tid:
             self._focus_edit(self.edit_txt)
@@ -2028,13 +2385,31 @@ class ReminderApp:
         if self.editing_id:
             self._harvest_edit(self.editing_id)
             self.save()
+        self._cancel_edit_job()
+        task = self._find_task(tid)
+        self._edit_orig = None
+        if task is not None:
+            self._edit_orig = {"text": task.get("text", ""), "updated": task.get("updated"),
+                               "deadline": task.get("deadline")}
         self.editing_id = tid
         self._render_tasks()
 
     def _cancel_edit(self):
         self.ime.reset()
+        self._cancel_edit_job()
+        tid = self.editing_id
+        orig = self._edit_orig
+        if tid and orig is not None:
+            for t in self.tasks:
+                if t["id"] == tid:
+                    t["text"] = orig.get("text", t.get("text", ""))
+                    t["updated"] = orig.get("updated", t.get("updated"))
+                    t["deadline"] = orig.get("deadline")
+                    break
+            self.save()
         self.editing_id = None
         self.edit_txt = None
+        self._edit_orig = None
         self._render_tasks()
 
     def _save_edit(self, tid=None, txt=None):
@@ -2057,8 +2432,10 @@ class ReminderApp:
                     t["updated"] = now_str()
                     t["deadline"] = deadline_to_str(parse_deadline(new))
                 break
+        self._cancel_edit_job()
         self.editing_id = None
         self.edit_txt = None
+        self._edit_orig = None
         self.save()
         self._render_tasks()
 
@@ -2265,11 +2642,21 @@ class ReminderApp:
                 edit.bind(seq, _edit_wheel)
 
             def _fit(e=None, w=edit, b=body):
-                self._autosize_edit(w, b.winfo_width())
+                try:
+                    if not b.winfo_exists() or not w.winfo_exists():
+                        return
+                    self._autosize_edit(w, b.winfo_width())
+                except tk.TclError:
+                    pass
 
-            edit.bind("<KeyRelease>", _fit)
+            def _on_key_release(e=None, tid=task["id"], w=edit):
+                _fit()
+                self._schedule_edit_autosave(tid)
+
+            edit.bind("<KeyRelease>", _on_key_release)
+            edit.bind("<FocusOut>", lambda e, tid=task["id"], w=edit: self._on_edit_focus_out(tid, w))
             body.bind("<Configure>", _fit)
-            self.root.after(60, lambda w=edit, b=body: self._autosize_edit(w, b.winfo_width()))
+            self.root.after(60, _fit)
             self.root.after(90, lambda w=edit: self._focus_edit(w))
         else:
             done = (st == "done")
@@ -3887,7 +4274,7 @@ class ReminderApp:
         self._close_export()
         self._toast(f"已导出 {len(tasks)} 条：{os.path.basename(path)}", 5000)
 
-    def _write_export(self, fmt, tasks=None, out_dir=None):
+    def _write_export(self, fmt, tasks=None, out_dir=None, base_name=None):
         if tasks is None:
             tasks = self._sorted_tasks()
         out_dir = out_dir or self.export_dir
@@ -3895,7 +4282,7 @@ class ReminderApp:
         stamp = now.strftime("%Y%m%d_%H%M%S")
         shown = now.strftime("%Y-%m-%d %H:%M:%S")
         os.makedirs(out_dir, exist_ok=True)
-        base = f"提醒清单_{len(tasks)}条_{stamp}" if len(tasks) < len(self.tasks) else f"提醒清单_{stamp}"
+        base = base_name or (f"提醒清单_{len(tasks)}条_{stamp}" if len(tasks) < len(self.tasks) else f"提醒清单_{stamp}")
         counts = "，".join(
             f"{STATUS_LABEL[s]} {sum(1 for t in tasks if t['status'] == s)} 条" for s in STATUS_ORDER
         )
@@ -3914,7 +4301,8 @@ class ReminderApp:
                         lines.append(f"{i}. ~~{body}~~  ")
                     else:
                         lines.append(f"{i}. {body}  ")
-                    lines.append(f"   - 输入日期：{task_input_date(t)}　创建：{t.get('created', '')}　更新：{t.get('updated', '')}")
+                    done_part = f"　完成：{t['done_at']}" if t.get("done_at") else ""
+                    lines.append(f"   - 输入日期：{task_input_date(t)}　创建：{t.get('created', '')}　更新：{t.get('updated', '')}{done_part}")
                 lines.append("")
             with open(path, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines).rstrip() + "\n")
@@ -3922,10 +4310,10 @@ class ReminderApp:
             path = os.path.join(out_dir, base + ".csv")
             buf = io.StringIO(newline="")
             wtr = csv.writer(buf)
-            wtr.writerow(["序号", "状态", "输入日期", "提醒内容", "创建时间", "更新时间"])
+            wtr.writerow(["序号", "状态", "输入日期", "提醒内容", "创建时间", "更新时间", "完成时间"])
             for i, t in enumerate(tasks, 1):
                 wtr.writerow([i, STATUS_LABEL[t["status"]], task_input_date(t), t["text"],
-                              t.get("created", ""), t.get("updated", "")])
+                              t.get("created", ""), t.get("updated", ""), t.get("done_at", "")])
             with open(path, "w", encoding="utf-8-sig", newline="") as f:
                 f.write(buf.getvalue())
         else:
@@ -3939,7 +4327,8 @@ class ReminderApp:
                 for i, t in enumerate(group, 1):
                     body = t["text"].replace("\n", "\n     ")
                     lines.append(f"{i}. {body}")
-                    lines.append(f"   输入日期：{task_input_date(t)}  创建：{t.get('created', '')}  更新：{t.get('updated', '')}")
+                    done_part = f"  完成：{t['done_at']}" if t.get("done_at") else ""
+                    lines.append(f"   输入日期：{task_input_date(t)}  创建：{t.get('created', '')}  更新：{t.get('updated', '')}{done_part}")
                 lines.append("")
             with open(path, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines).rstrip() + "\n")
@@ -3957,6 +4346,12 @@ class ReminderApp:
 
     # ---------- 隐藏 / 显示 ----------
     def hide_main(self):
+        if self.editing_id:
+            try:
+                self._harvest_edit(self.editing_id)
+                self.save()
+            except Exception:
+                pass
         self._remember_pos()
         self.ime.reset()
         self.root.withdraw()
@@ -3985,6 +4380,16 @@ class ReminderApp:
             pass
 
     def quit(self):
+        if self.editing_id:
+            try:
+                self._harvest_edit(self.editing_id)
+            except Exception:
+                pass
+        try:
+            self.save()
+        except Exception:
+            pass
+        self._cancel_edit_job()
         self._remember_pos()
         release_flash_lock()
         try:
@@ -3994,8 +4399,11 @@ class ReminderApp:
         try:
             if os.path.exists(SOCK_PATH):
                 os.unlink(SOCK_PATH)
+            if os.path.exists(IPC_PORT_PATH):
+                os.unlink(IPC_PORT_PATH)
         except OSError:
             pass
+        release_instance_lock()
         self.root.destroy()
 
     # ---------- 定时提醒（工作日工作时段每 10 分钟逐条） ----------
@@ -4004,8 +4412,9 @@ class ReminderApp:
         fire, key = should_remind_slot(now_dt, self.last_slot_key)
         if fire:
             self.last_slot_key = key
-            self._trigger_reminder("slot")
+            self._trigger_reminder("slot", key)
         self._refresh_deadline_labels()
+        self._check_cleanup(now_dt)
         self.root.after(2000, self._check_schedule)
 
     def _refresh_deadline_labels(self):
@@ -4043,28 +4452,70 @@ class ReminderApp:
         rem = (dl - now_dt).total_seconds()
         return -30 <= rem <= DUE_SOUND_WINDOW_SEC
 
-    def _pick_reminder_task(self, now_dt):
-        """按录入顺序（seq）在待办中/办理中之间逐个循环，跳过已完成；到期只在轮到时响铃，不插队。"""
+    def _pick_reminder_task(self, now_dt, peek=False):
+        """按录入顺序逐条轮换：一轮内每条未完成提醒只闪一次，跳过已完成。
+
+        未被处理（没点、没改状态）的提醒留在清单里，等这一轮全部走完后的下一轮再提醒，
+        本轮内不会插队重复；新录入的提醒按录入顺序加入本轮后半段（若已过其序号位置）或下一轮。
+        """
+        saved = None
+        if peek:
+            saved = (set(self._round_seen), self._round_cursor_seq, self.remind_cursor)
         active = [t for t in sorted(self.tasks, key=lambda t: t.get("seq", 0))
                   if t["status"] != "done"]
         if not active:
+            self._round_seen = set()
+            self._round_cursor_seq = None
             return None, False
-        ids = [t["id"] for t in active]
-        if self.remind_cursor in ids:
-            idx = (ids.index(self.remind_cursor) + 1) % len(ids)
+        pending = [t for t in active if t["id"] not in self._round_seen]
+        if not pending:
+            # 本轮全部提醒过一遍：开启下一轮，未处理的重新进入下一轮
+            self._round_seen = set()
+            self._round_cursor_seq = None
+            pending = active
+        cursor = self._round_cursor_seq
+        pick = None
+        if cursor is not None:
+            later = [t for t in pending if int(t.get("seq", 0)) > cursor]
+            if later:
+                pick = later[0]
+        if pick is None:
+            if cursor is not None and pending:
+                # 本轮排在后面的都提醒完了（剩下的都是后来才恢复/新增到前面的），直接进入下一轮
+                self._round_seen = set()
+                self._round_cursor_seq = None
+                pending = active
+            pick = pending[0]
+        need_sound = self._needs_due_sound(pick, now_dt)
+        if saved is not None:
+            self._round_seen, self._round_cursor_seq, self.remind_cursor = saved
         else:
-            idx = 0
-        pick = active[idx]
-        self.remind_cursor = pick["id"]
-        return pick, self._needs_due_sound(pick, now_dt)
+            self.remind_cursor = pick["id"]
+            self._round_cursor_seq = int(pick.get("seq", 0))
+            self._round_seen.add(pick["id"])
+        return pick, need_sound
 
-    def _trigger_reminder(self, source="slot"):
-        # 同一时刻只允许一条闪烁条：抢全局互斥锁，抢不到说明另一个实例（或上次触发）正在闪
+    def _trigger_reminder(self, source="slot", slot_key_value=None):
+        now_dt = datetime.datetime.now()
+        sk = slot_key_value or slot_key(now_dt)
+        # 每个 10 分钟时段全系统只闪一条：本进程或别的副本/重启前已为本时段闪过，直接不再弹
+        if source == "slot" and sk == self._slot_flash_key:
+            return
+        # 上一轮闪烁若还没收（极少见：系统睡眠让 60 秒定时器延后或上一时段没收），先结束它并释放锁
+        if self.flashing or (self.flash_win is not None and self.flash_win.winfo_exists()):
+            self._stop_flash()
+        # 同一时刻只允许一条闪烁条：抢全局互斥锁，抢不到说明另一个实例正在闪，本次放弃
         if not try_acquire_flash_lock():
             return
+        if source == "slot":
+            # 全局时段认领：其他副本或重启前已经为这个时段闪过，就不再弹第二条
+            if not claim_flash_slot(sk):
+                self._slot_flash_key = sk
+                release_flash_lock()
+                return
+            self._slot_flash_key = sk
         p = self.pal
-        now_dt = datetime.datetime.now()
-        task, need_sound = self._pick_reminder_task(now_dt)
+        task, need_sound = self._pick_reminder_task(now_dt, peek=(source == "test"))
         if task is None and source != "test":
             release_flash_lock()
             return
@@ -4224,6 +4675,261 @@ class ReminderApp:
         self._paint_flash(self._flash_phase)
         fw.after(520, self._flash_tick)
         self._flash_stop_job = self.root.after(FLASH_AUTO_STOP_MS, self._stop_flash)
+
+    # ---------- 已完成提醒满 1 天：提示导出备份并可在应用内删除 ----------
+    @staticmethod
+    def _parse_dt_str(val):
+        try:
+            return datetime.datetime.strptime(str(val or "").strip()[:19], "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return None
+
+    def _task_done_dt(self, task):
+        if task.get("status") != "done":
+            return None
+        for k in ("done_at", "updated", "created"):
+            dt = self._parse_dt_str(task.get(k))
+            if dt is not None:
+                return dt
+        return None
+
+    def _done_overdue_tasks(self, now_dt=None):
+        """已完成且完成时间距现在满 1 天的提醒（按录入顺序）。"""
+        now_dt = now_dt or datetime.datetime.now()
+        out = []
+        for t in sorted(self.tasks, key=lambda t: t.get("seq", 0)):
+            if t.get("status") != "done":
+                continue
+            dt = self._task_done_dt(t)
+            if dt is not None and (now_dt - dt).total_seconds() >= CLEANUP_AFTER_SEC:
+                out.append(t)
+        return out
+
+    def _close_cleanup_if_open(self):
+        if self.cleanup_win is not None:
+            try:
+                if self.cleanup_win.winfo_exists():
+                    self.cleanup_win.destroy()
+            except tk.TclError:
+                pass
+        self.cleanup_win = None
+
+    def _snooze_cleanup(self):
+        """“稍后再说”/关窗后 24 小时不再弹，到点再提示。"""
+        self.cleanup_snooze_until = time.time() + CLEANUP_SNOOZE_SEC
+        self._cleanup_next_check = 0.0
+        self.save()
+
+    def _delete_done_items(self, items):
+        """在应用内删除指定的已完成提醒（不写外部文件，删前应由调用方先导出备份）。"""
+        ids = {t.get("id") for t in items}
+        if not ids:
+            return 0
+        if self.editing_id in ids:
+            self.editing_id = None
+            self.edit_txt = None
+            self._edit_orig = None
+            self._cancel_edit_job()
+        if self.popup_task_id in ids:
+            self._close_popup()
+        if self.flash_task_id in ids:
+            self._stop_flash()
+        before = len(self.tasks)
+        self.tasks = [t for t in self.tasks if t.get("id") not in ids]
+        self._sound_done = {x for x in self._sound_done if x[0] not in ids}
+        self.save()
+        self._render_tasks()
+        return before - len(self.tasks)
+
+    def _check_cleanup(self, now_dt=None):
+        """每次调度检查时顺带看一眼：有没有满 1 天的已完成提醒需要提示导出备份/删除。"""
+        if os.environ.get("REMINDER_TEST"):
+            return
+        now_dt = now_dt or datetime.datetime.now()
+        if self.cleanup_win is not None:
+            try:
+                if self.cleanup_win.winfo_exists():
+                    return
+            except tk.TclError:
+                pass
+            self.cleanup_win = None
+        ts = now_dt.timestamp()
+        if ts < self.cleanup_snooze_until:
+            return
+        if ts < self._cleanup_next_check:
+            return
+        self._cleanup_next_check = ts + CLEANUP_RECHECK_SEC
+        overdue = self._done_overdue_tasks(now_dt)
+        if overdue:
+            self._open_cleanup_dialog(overdue)
+
+    def _open_cleanup_dialog(self, items=None):
+        if self.cleanup_win is not None:
+            try:
+                if self.cleanup_win.winfo_exists():
+                    self.cleanup_win.lift()
+                    self.cleanup_win.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self.cleanup_win = None
+        if items is None:
+            items = self._done_overdue_tasks()
+        items = [t for t in items if self._find_task(t.get("id")) is not None]
+        if not items:
+            return
+        if self.editing_id:
+            self._harvest_edit(self.editing_id)
+            self.save()
+        p = self.pal
+        n = len(items)
+        rows = items[:5]
+        self.root.update_idletasks()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        W = min(S(440), sw - S(16))
+        H = min(S(152) + S(29) * len(rows) + (S(24) if n > len(rows) else 0), S(360), sh - S(80))
+        if self.hidden:
+            x = max(S(8), (sw - W) // 2)
+            y = max(S(8), sh // 7)
+        else:
+            x = self.root.winfo_rootx() + (self.win_w - W) // 2
+            y = self.root.winfo_rooty() + S(30)
+            x = max(S(8), min(x, sw - W - S(8)))
+            y = max(S(8), min(y, sh - H - S(48)))
+
+        w = tk.Toplevel(self.root)
+        self._apply_window_icon(w)
+        self.cleanup_win = w
+        w.title("已完成提醒已满 1 天")
+        w.configure(background=p["bg"])
+        w.resizable(False, False)
+        w.geometry(f"{W}x{H}+{x}+{y}")
+        try:
+            w.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+        def drop_top():
+            try:
+                if w.winfo_exists():
+                    w.attributes("-topmost", False)
+                    w.lift()
+                    w.focus_force()
+            except tk.TclError:
+                pass
+
+        w.after(700, drop_top)
+
+        outer = tk.Frame(w, background=p["bg"], highlightthickness=1, highlightbackground=p["border"])
+        outer.pack(fill="both", expand=True)
+
+        tk.Label(outer, text="已完成提醒已满 1 天", background=p["bg"], foreground=p["text"],
+                 font=self.f_title, anchor="w").pack(fill="x", padx=S(16), pady=(S(12), S(4)))
+
+        tk.Label(outer, text=f"以下 {n} 条已完成提醒已经超过 1 天。\n建议先导出备份，再在应用内删掉，免得越积越多。",
+                 background=p["bg"], foreground=p["sub"], font=self.f_tiny, anchor="w",
+                 justify="left", wraplength=W - S(32)).pack(fill="x", padx=S(16), pady=(0, S(8)))
+
+        box = tk.Frame(outer, background=p["panel"], highlightthickness=1, highlightbackground=p["border"])
+        box.pack(fill="x", padx=S(16), pady=(0, S(6)))
+        for i, t in enumerate(rows, 1):
+            r = tk.Frame(box, background=p["panel"])
+            r.pack(fill="x", padx=S(10), pady=(S(7) if i == 1 else S(2), 0))
+            tk.Label(r, text=f"{i}.", background=p["panel"], foreground=p["sub"],
+                     font=self.f_tiny).pack(side="left")
+            tk.Label(r, text=self._preview_text(t.get("text", ""), limit=17), background=p["panel"],
+                     foreground=p["text"], font=self.f_tiny).pack(side="left", padx=(S(4), 0))
+            tk.Label(r, text="完成于 " + str(t.get("done_at") or "")[:16], background=p["panel"],
+                     foreground=p["sub"], font=self.f_tiny).pack(side="right")
+        if n > len(rows):
+            tk.Label(box, text=f"…… 另有 {n - len(rows)} 条，导出/删除时一并处理", background=p["panel"],
+                     foreground=p["sub"], font=self.f_tiny, anchor="w").pack(fill="x", padx=S(10), pady=(S(4), 0))
+        tk.Frame(box, background=p["panel"], height=S(8)).pack(fill="x")
+
+        hint = tk.Label(outer, text=" ", background=p["bg"], foreground=p["sub"], font=self.f_tiny,
+                        anchor="w", justify="left", wraplength=W - S(32))
+        hint.pack(fill="x", padx=S(16), pady=(0, S(4)))
+
+        def set_hint(msg, error=False):
+            try:
+                hint.configure(text=msg, foreground="#E5484D" if error else p["sub"])
+            except tk.TclError:
+                pass
+
+        btns = tk.Frame(outer, background=p["bg"])
+        btns.pack(fill="x", padx=S(16), pady=(0, S(10)))
+
+        b_later = tk.Label(btns, text="稍后再说", background=p["hover"], foreground=p["text"],
+                           font=self.f_small, padx=S(10), pady=S(4))
+        b_later.pack(side="left")
+
+        b_del = tk.Label(btns, text="在应用内删除", background="#E5484D", foreground="#FFFFFF",
+                         font=self.f_small, padx=S(10), pady=S(4))
+        b_del.pack(side="right")
+
+        b_exp = tk.Label(btns, text="导出备份", background=p["text"], foreground=p["panel"],
+                         font=self.f_small, padx=S(12), pady=S(4))
+        b_exp.pack(side="right", padx=(0, S(8)))
+
+        def on_later(e=None):
+            self._snooze_cleanup()
+            self._close_cleanup_if_open()
+            self._toast("已稍后处理，24 小时后再提示整理已完成提醒", 4000)
+            return "break"
+
+        def on_delete(e=None):
+            try:
+                ans = messagebox.askyesno(
+                    "删除已完成提醒",
+                    f"将删除 {n} 条已完成提醒，删除后无法恢复。\n建议先点「导出备份」。\n\n确定现在删除吗？",
+                    parent=w)
+            except Exception:
+                ans = False
+            if not ans:
+                return "break"
+            removed = self._delete_done_items(items)
+            self._snooze_cleanup()
+            self._close_cleanup_if_open()
+            self._toast(f"已在应用内删除 {removed} 条已完成提醒", 5000)
+            return "break"
+
+        def on_export(e=None):
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            try:
+                path = self._write_export("txt", items, self.export_dir,
+                                          base_name=f"已完成提醒备份_{stamp}")
+            except Exception as ex:
+                set_hint(f"导出失败：{ex}", True)
+                return "break"
+            set_hint(f"已导出备份：{self._short_path(path, S(360))}")
+            try:
+                ans = messagebox.askyesno(
+                    "导出备份完成",
+                    f"已导出备份到：\n{path}\n\n是否现在在应用内删掉这 {n} 条已完成提醒？",
+                    parent=w)
+            except Exception:
+                ans = False
+            if ans:
+                removed = self._delete_done_items(items)
+                self._snooze_cleanup()
+                self._close_cleanup_if_open()
+                self._toast(f"已导出备份并在应用内删除 {removed} 条已完成提醒", 5000)
+            else:
+                self._snooze_cleanup()
+                self._close_cleanup_if_open()
+                self._toast(f"已导出备份 {n} 条，提醒内容仍保留在应用内", 5000)
+            return "break"
+
+        def on_close_window(e=None):
+            self._snooze_cleanup()
+            self._close_cleanup_if_open()
+            return "break"
+
+        for lbl, fn in ((b_later, on_later), (b_del, on_delete), (b_exp, on_export)):
+            lbl.bind("<Button-1>", fn)
+            lbl.bind("<Enter>", lambda e, x=lbl: x.configure(cursor="hand2"))
+        w.protocol("WM_DELETE_WINDOW", on_close_window)
+        w.bind("<Escape>", on_close_window)
 
     def _current_flash_colors(self, phase=None):
         if phase is None:
@@ -4501,14 +5207,33 @@ class ReminderApp:
 
     # ---------- 单实例唤醒 ----------
     def _start_ipc(self):
-        try:
-            if os.path.exists(SOCK_PATH):
-                os.unlink(SOCK_PATH)
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(SOCK_PATH)
-            srv.listen(5)
-        except OSError:
-            return
+        if IS_WIN:
+            srv = None
+            try:
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(5)
+                port = srv.getsockname()[1]
+                tmp = IPC_PORT_PATH + ".%d.tmp" % os.getpid()
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(str(port))
+                os.replace(tmp, IPC_PORT_PATH)
+            except OSError:
+                if srv is not None:
+                    try:
+                        srv.close()
+                    except OSError:
+                        pass
+                return
+        else:
+            try:
+                if os.path.exists(SOCK_PATH):
+                    os.unlink(SOCK_PATH)
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.bind(SOCK_PATH)
+                srv.listen(5)
+            except OSError:
+                return
 
         def serve():
             while True:
@@ -4537,9 +5262,18 @@ class ReminderApp:
 
 
 def main():
-    if not os.environ.get("REMINDER_TEST") and wake_existing():
-        print("已有实例在运行，已唤起它的窗口。")
-        return
+    if not os.environ.get("REMINDER_TEST"):
+        if wake_existing():
+            print("已有实例在运行，已唤起它的窗口。")
+            return
+        if not acquire_instance_lock():
+            # 另一个副本可能刚启动还没建好套接字，稍等重试唤起它，本进程不再多开一份
+            for _ in range(12):
+                if wake_existing():
+                    break
+                time.sleep(0.25)
+            print("已有实例在运行，已唤起它的窗口。")
+            return
     ReminderApp()
 
 
