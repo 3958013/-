@@ -128,11 +128,19 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1-win7-win11
-          name: Desktop Reminder Portable v1.1 (Windows 7 SP1 - Windows 11)
+          tag_name: v1.3.1-win7-win11
+          name: Desktop Reminder Portable v1.3.1 (Windows 7 SP1 - Windows 11)
           body: |
             Python 3.8.10 + PyInstaller 5.13.2, UCRT runtime DLLs bundled.
 
+            Changes in v1.3.1 (Windows):
+            - same reminder logic as Linux v1.3: one flashing reminder per 10-minute slot, one item per round,
+              auto-stop after 60s, unhandled items return next round, global per-slot claim, instance lock
+            - Windows fixes: single-instance wake via loopback TCP (Win7 has no AF_UNIX sockets),
+              process liveness via OpenProcess (never os.kill(pid, 0) on Windows), byte-range msvcrt locks
+              for flash mutex and slot claim so a crash never blocks later reminders
+
+            Files:
             - DesktopReminder-x86.exe: 32-bit onefile, runs on Win7 SP1 x86/x64 through Win11 x64
             - DesktopReminder-x64.exe: 64-bit onefile, runs on Win7 SP1 x64 through Win11 x64
             - DesktopReminder-Portable-x86.zip: portable folder edition with all runtime DLLs exposed
