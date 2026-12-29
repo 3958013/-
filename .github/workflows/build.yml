@@ -128,23 +128,29 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.5.0-win7-win11
-          name: Desktop Reminder Portable v1.5.0 (Windows 7 SP1 - Windows 11)
+          tag_name: v1.6.0-win7-win11
+          name: Desktop Reminder Portable v1.6.0 (Windows 7 SP1 - Windows 11)
           body: |
             Python 3.8.10 + PyInstaller 5.13.2, UCRT runtime DLLs bundled.
 
-            Changes in v1.5.0 (Windows, synced with Linux v1.4.0 + v1.5.0):
-            - v1.4.0: no more repeated flashing: global per-slot claim with a 3-minute hard gap between
-              flashes (persisted JSON claim), in-process hard gap, round progress saved to data file so a
-              restart / reboot continues where it left off; startup cleanup of leftover older instances
-              (Windows: tasklist scan by image name); runtime log written to data dir
-            - v1.5.0: import reminders from exported files (Markdown/CSV/TXT, auto-detected) or plain text
-              (one reminder per line); imported items default to "todo"; "generate template" button in the
-              import dialog writes plain-text and export-format templates to the desktop; folder picker now
-              browses the whole computer (all drives, hidden folders, free path input)
-            - Windows specifics: real desktop folder via SHGetFolderPathW (OneDrive redirect safe),
-              all v1.3.1 Windows fixes kept (loopback TCP single-instance wake, OpenProcess liveness,
-              msvcrt byte-range locks)
+            Changes in v1.6.0 (Windows, synced with Linux v1.6.0):
+            - clicking "Import" first opens the unified path picker to choose the file to import
+              (whole computer: any drive / folder / hidden folder, or paste a full path and press Enter);
+              the import confirm dialog then opens pre-filled with a live preview, and its "choose file"
+              button opens the very same path picker
+            - clicking "Export" first opens the same path picker to choose the target folder
+              (starts at the last export folder, "select folder and continue"), then the export list dialog
+            - file mode lists folders and files in one grid (folders first); double-click a folder to enter,
+              double-click a file to pick it; "new folder" works in place in any current directory
+              (Windows: rejects : * ? " < > | and names ending with a dot or space)
+            - import, export, data-folder and "new folder" share one identical picker: free path input,
+              drop-down with recent / whole computer (all drive letters) / common places, up, show hidden,
+              right-click menu, Delete key; last import folder remembered (import_dir in data file)
+            - all v1.4.0 / v1.5.0 features kept: anti-repeat flashing with 3-minute hard gap, persisted round
+              progress, runtime log, startup cleanup of old instances, import formats + template generator
+            - Windows specifics: real desktop folder via SHGetFolderPathW (OneDrive redirect safe);
+              tasklist-based old-instance scan; loopback TCP single-instance wake; OpenProcess liveness;
+              msvcrt byte-range locks
 
             Files:
             - DesktopReminder-x86.exe: 32-bit onefile, runs on Win7 SP1 x86/x64 through Win11 x64

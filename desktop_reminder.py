@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-桌面提醒工具（v1.5.0 · Windows 免安装版）
+桌面提醒工具（v1.6.0 · Windows 免安装版）
 
 功能：
 - 一条条录入提醒内容，不限条数（无上限）、不限字数；每条自动记录输入日期，导出时单列保存
@@ -26,9 +26,10 @@
 - 数据保存位置可自定义：运行期间可在“数据位置”里随时更改文件夹，选择文件夹时路径后可直接“新建文件夹”，立即迁移并记住
 - 提醒内容支持一键清除全部（点清单上方“一键清除”，确认后清空并保存）
 - 支持导入提醒：可使用本应用导出的 Markdown/CSV/TXT 文件（自动识别），也可用纯文本一行一条；导入后全部默认“待办中”，
-  导入窗内置“生成模板”，一键在桌面生成纯文本与导出格式两份模板
-- 选择文件夹时可在整个电脑范围内自由选择：路径框直接输入任意路径（根目录、其它分区、U 盘、隐藏文件夹），
-  下拉菜单列出所有磁盘/挂载点，可切换显示隐藏文件夹
+  导入窗内置“生成模板”，一键在桌面生成纯文本与导出格式两份模板；点底栏“导入”“导出”都会先弹出统一的路径选择对话框
+- 导入文件、导出文件夹、数据位置与新建文件夹共用同一套路径选择对话框，可在整个电脑范围内自由选择：
+  路径框直接输入任意文件/文件夹路径（根目录、其它分区、U 盘、隐藏文件夹），下拉菜单列出所有磁盘/挂载点，
+  可切换显示隐藏文件夹，新建文件夹在当前所在目录创建
 
 运行：在 Windows 7 SP1 / 8 / 10 / 11 下直接双击 "桌面提醒工具.exe"（免安装，无需先装 Python）
 数据文件：默认同 exe 目录 reminders_data.json，可在程序内改到任意文件夹（含全部条数与编辑内容）
@@ -54,7 +55,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 from collections import deque
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 from uuid import uuid4
 
 def _app_base_dir():
@@ -77,7 +78,7 @@ def _app_base_dir():
 
 
 def _system_desktop_dir():
-    """当前系统的“桌面”文件夹：Windows 优先取注册表中的真实桌面（兼容 OneDrive 重定向）。"""
+    """当前系统的“桌面”文件夹：Windows 取注册表中的真实桌面（兼容 OneDrive 重定向）。"""
     if sys.platform.startswith("win"):
         try:
             import ctypes
@@ -1971,6 +1972,7 @@ class ReminderApp:
         self._import_hint = None
         self._import_preview = None
         self.export_dir = DEFAULT_EXPORT_DIR
+        self.import_dir = ""         # 上次导入文件所在文件夹（下次打开选择窗时沿用）
         self._export_selected = set()
         self._export_rows = {}
         self._toast_job = None
@@ -1999,7 +2001,7 @@ class ReminderApp:
         self._dc_total_h = 0
         self._dc_view_w = 0
         self._dc_history = []         # 最近访问过的位置
-        self._dc_mode = None          # 选择窗用途："data"（数据位置）/ "export"（导出文件夹）
+        self._dc_mode = None          # 选择窗用途："data"（数据位置）/ "export"（导出窗内改目录）/ "export_pick"（点导出先选目录）/ "import_file"（选要导入的文件）
         self._dc_show_hidden = False  # 文件夹选择窗是否显示隐藏文件夹
         self._dc_hide_btn = None
         self._dc_menu = None
@@ -2152,6 +2154,9 @@ class ReminderApp:
             ed = data.get("export_dir")
             if isinstance(ed, str) and ed.strip() and not os.environ.get("REMINDER_EXPORT_DIR"):
                 self.export_dir = ed
+            idir = data.get("import_dir")
+            if isinstance(idir, str) and idir.strip() and os.path.isdir(idir):
+                self.import_dir = idir
             # 工作日 / 工作时段（缺省或非法时回到默认周一至周五 8:30—17:00）
             apply_work_schedule(DEFAULT_WORK_DAYS, DEFAULT_WORK_START_MIN, DEFAULT_WORK_END_MIN)
             wd = data.get("work_days")
@@ -2172,6 +2177,7 @@ class ReminderApp:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"tasks": self.tasks, "pos": [self.win_x, self.win_y],
                            "export_dir": self.export_dir,
+                           "import_dir": getattr(self, "import_dir", ""),
                            "cleanup_snooze_until": self.cleanup_snooze_until,
                            "work_days": list(WORK_DAYS),
                            "work_start": fmt_hhmm(WORK_START_MIN),
@@ -2399,8 +2405,8 @@ class ReminderApp:
         self._reg(self.foot_lbl, background="bg", foreground="sub")
         self._btn(foot, "退出", self.quit, font=self.f_tiny, pad=(7, 2), fg_key="sub").pack(side="right")
         self._btn(foot, "测试", lambda: self._trigger_reminder("test"), font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
-        self._btn(foot, "导出", self._open_export, font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
-        self._btn(foot, "导入", self._open_import, font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
+        self._btn(foot, "导出", self._export_clicked, font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
+        self._btn(foot, "导入", self._import_clicked, font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
         self._btn(foot, "数据位置", self._open_data_dialog, font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
         self._btn(foot, "工作时段", self._open_work_dialog, font=self.f_tiny, pad=(7, 2)).pack(side="right", padx=(0, 2))
 
@@ -3314,8 +3320,15 @@ class ReminderApp:
                 pass
             self.dir_chooser_win = None
         self._dc_mode = mode
-        is_export = mode == "export"
+        is_file = mode == "import_file"
+        is_export = mode in ("export", "export_pick")
+        is_pick = mode == "export_pick"
         p = self.pal
+        if is_file and os.path.isfile(start_dir):
+            start_dir = os.path.dirname(start_dir)
+        if not start_dir or not os.path.isdir(start_dir):
+            desk = desktop_dir()
+            start_dir = desk if os.path.isdir(desk) else os.path.expanduser("~")
         self._dc_cur = start_dir
         self._dc_items = []
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -3326,6 +3339,9 @@ class ReminderApp:
             if is_export:
                 if self.export_win is not None and self.export_win.winfo_exists():
                     par = self.export_win
+            elif is_file:
+                if self.import_win is not None and self.import_win.winfo_exists():
+                    par = self.import_win
             elif self.data_win is not None and self.data_win.winfo_exists():
                 par = self.data_win
         except tk.TclError:
@@ -3337,7 +3353,7 @@ class ReminderApp:
         w = tk.Toplevel(self.root)
         self._apply_window_icon(w)
         self.dir_chooser_win = w
-        w.title("选择导出文件夹" if is_export else "选择数据保存文件夹")
+        w.title("选择要导入的文件" if is_file else ("选择导出文件夹" if is_export else "选择数据保存文件夹"))
         w.configure(background=p["bg"])
         w.resizable(False, False)
         w.transient(par)
@@ -3346,10 +3362,14 @@ class ReminderApp:
         outer = tk.Frame(w, background=p["bg"], highlightthickness=1, highlightbackground=p["border"])
         outer.pack(fill="both", expand=True)
 
-        tk.Label(outer, text="选择导出文件夹" if is_export else "选择数据保存文件夹", background=p["bg"],
-                  foreground=p["text"], font=self.f_title, anchor="w").pack(fill="x", padx=16, pady=(12, 4))
+        tk.Label(outer, text=("选择要导入的文件" if is_file else ("选择导出文件夹" if is_export else "选择数据保存文件夹")),
+                  background=p["bg"], foreground=p["text"], font=self.f_title, anchor="w").pack(fill="x", padx=16, pady=(12, 4))
         desc_text = (
-            "选中的文件夹将用来保存导出的提醒文件。可在整台电脑范围内选：路径框直接输入或粘贴任意路径（支持根目录、其它分区、U 盘、隐藏文件夹），按回车跳转；点路径后的下拉按钮可切换所有磁盘/挂载点与常用位置；「新建文件夹」在当前位置新建，不合适可按 Delete、右键菜单或点「删除文件夹」删掉（只能删空文件夹）。"
+            "选中的文件将导入到提醒清单（支持 .txt / .csv / .md 等文本文件，编码自动识别）。可在整台电脑范围内选：路径框直接输入或粘贴文件/文件夹路径（支持根目录、其它分区、U 盘、隐藏文件夹）按回车；下拉按钮可切换所有磁盘/挂载点与常用位置；双击文件夹进入，单击文件后点「选择此文件」；「新建文件夹」在当前文件夹新建，不合适可按 Delete、右键菜单或点「删除文件夹」删掉（只能删空文件夹）。"
+            if is_file else
+            ("选中的文件夹将作为导出目标，随后打开导出清单勾选条目和格式。可在整台电脑范围内选：路径框直接输入或粘贴任意路径（支持根目录、其它分区、U 盘、隐藏文件夹）按回车；下拉按钮可切换所有磁盘/挂载点与常用位置；「新建文件夹」在当前位置新建，不合适可按 Delete、右键菜单或点「删除文件夹」删掉（只能删空文件夹）。"
+             if is_pick else
+             "选中的文件夹将用来保存导出的提醒文件。可在整台电脑范围内选：路径框直接输入或粘贴任意路径（支持根目录、其它分区、U 盘、隐藏文件夹），按回车跳转；点路径后的下拉按钮可切换所有磁盘/挂载点与常用位置；「新建文件夹」在当前位置新建，不合适可按 Delete、右键菜单或点「删除文件夹」删掉（只能删空文件夹）。")
             if is_export else
             "选中的文件夹将保存 reminders_data.json，当前提醒数据会立即迁过去并记住。可在整台电脑范围内选：路径框直接输入或粘贴任意路径（支持根目录、其它分区、U 盘、隐藏文件夹），按回车跳转；点路径后的下拉按钮可切换所有磁盘/挂载点与常用位置；「新建文件夹」在当前位置新建，不合适可按 Delete、右键菜单或点「删除文件夹」删掉（只能删空文件夹）。"
         )
@@ -3475,7 +3495,8 @@ class ReminderApp:
         del_b.bind("<Button-1>", lambda e: self._dc_delete_selected())
         del_b.bind("<Enter>", lambda e: del_b.configure(foreground="#FF8A8A" if self.dark else "#E5484D"))
         del_b.bind("<Leave>", lambda e: self._dc_update_del_btn())
-        choose_b = tk.Label(bottom, text="选择此文件夹", background=p["doing"], foreground="#FFFFFF",
+        choose_b = tk.Label(bottom, text=("选择此文件" if is_file else ("选择文件夹并继续" if is_pick else "选择此文件夹")),
+                             background=p["doing"], foreground="#FFFFFF",
                              font=self.f_tiny, padx=14, pady=4)
         choose_b.pack(side="right")
         choose_b.bind("<Button-1>", lambda e: self._dc_confirm())
@@ -3510,8 +3531,12 @@ class ReminderApp:
         w.lift()
         w.focus_force()
 
-    def _dc_norm_path(self, raw):
-        """把用户输入的路径整理成绝对路径：去引号、展开 ~ 与环境变量、相对路径按当前位置解析、文件路径取其所在目录。"""
+    def _dc_file_mode(self):
+        """当前选择窗是否是“选择要导入的文件”模式（列表同时显示文件夹和文件）。"""
+        return getattr(self, "_dc_mode", None) == "import_file"
+
+    def _dc_resolve_path(self, raw, keep_file=False):
+        """把用户输入的路径整理成绝对路径：去引号、展开 ~ 与环境变量、相对路径按当前位置解析。"""
         raw = str(raw or "").strip()
         if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
             raw = raw[1:-1].strip()
@@ -3532,11 +3557,15 @@ class ReminderApp:
             raw = os.path.join(base, raw)
         try:
             raw = os.path.abspath(raw)
-            if os.path.isfile(raw):
+            if not keep_file and os.path.isfile(raw):
                 raw = os.path.dirname(raw)
         except Exception:
             return ""
         return raw
+
+    def _dc_norm_path(self, raw):
+        """把用户输入的路径整理成所在的文件夹（文件路径取其所在目录）。"""
+        return self._dc_resolve_path(raw, keep_file=False)
 
     def _dc_toggle_hidden(self):
         self._dc_show_hidden = not getattr(self, "_dc_show_hidden", False)
@@ -3601,16 +3630,26 @@ class ReminderApp:
         return out
 
     def _dc_load(self, path, note=None, error=False):
-        """加载并显示某个文件夹下的子文件夹。"""
+        """加载并显示某个文件夹下的子文件夹；导入文件模式同时列出文件。"""
         path = self._dc_norm_path(path)
         if not path or not os.path.isdir(path):
             self._dc_set_hint("文件夹不存在，请检查路径后重试", True)
             return False
         try:
             show_hidden = bool(getattr(self, "_dc_show_hidden", False))
-            names = [n for n in os.listdir(path)
-                     if (show_hidden or not n.startswith(".")) and os.path.isdir(os.path.join(path, n))]
-            names.sort(key=lambda x: x.lower())
+            dirs = []
+            files = []
+            for n in os.listdir(path):
+                if not show_hidden and n.startswith("."):
+                    continue
+                q = os.path.join(path, n)
+                if os.path.isdir(q):
+                    dirs.append(n)
+                elif self._dc_file_mode() and os.path.isfile(q):
+                    files.append(n)
+            dirs.sort(key=lambda x: x.lower())
+            files.sort(key=lambda x: x.lower())
+            names = dirs + files
         except Exception as ex:
             self._dc_set_hint(f"打不开这个文件夹：{ex}", True)
             return False
@@ -3636,14 +3675,21 @@ class ReminderApp:
         self._dc_items = items
         self._dc_sel = None
         self._dc_redraw(keep_view=False)
-        if not names and not items:
+        if self._dc_file_mode():
+            if not dirs and not files:
+                self._dc_set_hint("这个文件夹下没有子文件夹或文件，可点“新建文件夹”新建，或切换到别的位置", False)
+            elif note:
+                self._dc_set_hint(note, error)
+            else:
+                self._dc_set_hint(
+                    f"共 {len(dirs)} 个文件夹、{len(files)} 个文件；双击文件夹进入，单击文件后点“选择此文件”（.txt / .csv / .md 等文本都可导入）", False)
+        elif not names and not items:
             self._dc_set_hint("这个文件夹下没有子文件夹，可直接“选择此文件夹”，或点“新建文件夹”", False)
         elif note:
             self._dc_set_hint(note, error)
         else:
             self._dc_set_hint(f"共 {len(names)} 个子文件夹；双击图标进入，单击选中后点“选择此文件夹”，右键图标可打开或删除", False)
         return True
-
     @staticmethod
     def _dc_short_name(name, max_units=32):
         """按显示宽度截断很长的文件夹名（中文按 2 个单位），超出加省略号。"""
@@ -3698,7 +3744,7 @@ class ReminderApp:
         return "break"
 
     def _dc_redraw(self, keep_view=False):
-        """按网格重绘文件夹图标（图形模式）。"""
+        """按网格重绘图标（文件夹模式画文件夹；导入文件模式同时画文件图标）。"""
         cv = self._dc_view
         if cv is None:
             return
@@ -3721,9 +3767,12 @@ class ReminderApp:
             f_back, f_front, f_line, f_arrow = "#7E5B1D", "#C3943A", "#E2C27A", "#FFF3D6"
         else:
             f_back, f_front, f_line, f_arrow = "#E2A43A", "#F8C75D", "#FFE7AE", "#FFFFFF"
-        # 系统文件夹/上级图标（取不到时退回下面的自绘图形）
+        # 系统文件夹/上级/文件图标（取不到时退回下面的自绘图形）
         folder_img = self._icon(("folder",), S(48))
         up_img = self._icon(("go-up", "folder-parent"), S(40))
+        file_img = self._icon(("text-x-generic", "document", "file"), S(40)) if self._dc_file_mode() else None
+        paper = "#F4F1E8" if not self.dark else "#CFC8B8"
+        paper_line = "#8A8272" if not self.dark else "#5B564B"
         cw, ch = S(112), S(100)
         gx, gy, pad = S(6), S(6), S(10)
         cols = max(1, (wpx - 2 * pad + gx) // (cw + gx))
@@ -3745,6 +3794,12 @@ class ReminderApp:
             cx = (x1 + x2) // 2
             ix = cx - S(28)
             iy = y1 + S(12)
+            is_file_item = False
+            if item != ".." and self._dc_file_mode():
+                try:
+                    is_file_item = os.path.isfile(os.path.join(self._dc_cur or "", item))
+                except Exception:
+                    is_file_item = False
             if item == "..":
                 if up_img is not None:
                     cv.create_image(cx, iy + S(24), image=up_img, anchor="center")
@@ -3753,6 +3808,19 @@ class ReminderApp:
                                       fill=f_arrow, outline="")
                     cv.create_rectangle(cx - S(3), iy + S(33), cx + S(3), iy + S(41), fill=f_arrow, outline="")
                 label = "上一级"
+            elif is_file_item:
+                if file_img is not None:
+                    cv.create_image(cx, iy + S(22), image=file_img, anchor="center")
+                else:
+                    px, py = cx - S(16), iy + S(4)
+                    cv.create_rectangle(px, py, px + S(32), py + S(42), fill=paper, outline=paper_line)
+                    cv.create_polygon(px + S(20), py, px + S(32), py + S(12), px + S(20), py + S(12),
+                                      fill=paper, outline=paper_line)
+                    for k in range(3):
+                        yy = py + S(20) + k * S(7)
+                        cv.create_line(px + S(6), yy, px + (S(26) if k < 2 else S(22)), yy,
+                                       fill=paper_line, width=S(1))
+                label = self._dc_short_name(item)
             else:
                 if folder_img is not None:
                     cv.create_image(cx, iy + S(24), image=folder_img, anchor="center")
@@ -3779,7 +3847,6 @@ class ReminderApp:
         except tk.TclError:
             pass
         self._dc_update_del_btn()
-
     def _dc_hit(self, e):
         cv = self._dc_view
         if cv is None:
@@ -3807,7 +3874,7 @@ class ReminderApp:
         return "break"
 
     def _dc_on_right_click(self, e):
-        """右键点击图标：弹出菜单（打开 / 选择此文件夹 / 删除文件夹）。"""
+        """右键点击图标：弹出菜单（打开文件夹 / 选择 / 删除文件夹）。"""
         idx = self._dc_hit(e)
         if idx is None:
             return "break"
@@ -3815,6 +3882,8 @@ class ReminderApp:
             self._dc_sel = idx
             self._dc_redraw(keep_view=True)
         item = self._dc_items[idx]
+        target = os.path.join(self._dc_cur or "", item) if item != ".." else ""
+        is_file_item = self._dc_file_mode() and item != ".." and os.path.isfile(target)
         p = self.pal
         try:
             menu = tk.Menu(self.dir_chooser_win, tearoff=0, background=p["panel"], foreground=p["text"],
@@ -3825,9 +3894,12 @@ class ReminderApp:
             return "break"
         if item == "..":
             menu.add_command(label="返回上一级", command=self._dc_enter_selected)
+        elif is_file_item:
+            menu.add_command(label="选择此文件", command=self._dc_confirm)
         else:
             menu.add_command(label="打开文件夹", command=self._dc_enter_selected)
-            menu.add_command(label="选择此文件夹", command=self._dc_confirm)
+            if not self._dc_file_mode():
+                menu.add_command(label="选择此文件夹", command=self._dc_confirm)
             menu.add_separator()
             menu.add_command(label="删除文件夹", foreground=("#FF8A8A" if self.dark else "#E5484D"),
                              command=self._dc_delete_selected)
@@ -3842,7 +3914,6 @@ class ReminderApp:
             except Exception:
                 pass
         return "break"
-
     def _dc_on_double(self, e):
         idx = self._dc_hit(e)
         if idx is None:
@@ -3957,11 +4028,16 @@ class ReminderApp:
     def _dc_go_path(self):
         p = self._dc_path_entry.get().strip()
         if not p:
-            self._dc_set_hint("请填写文件夹路径", True)
+            self._dc_set_hint("请填写要前往的文件夹路径，或文件的完整路径", True)
             return "break"
+        if self._dc_file_mode():
+            full = self._dc_resolve_path(p, keep_file=True)
+            if full and os.path.isfile(full):
+                self._close_dir_chooser()
+                self._on_import_file_picked(full)
+                return "break"
         self._dc_load(p)
         return "break"
-
     def _dc_go_up(self):
         cur = self._dc_cur or os.path.expanduser("~")
         parent = os.path.dirname(cur)
@@ -3973,10 +4049,10 @@ class ReminderApp:
 
     def _dc_enter_selected(self):
         if not self._dc_items:
-            self._dc_set_hint("这个文件夹下没有可进入的子文件夹", True)
+            self._dc_set_hint("这个文件夹下没有可选的子文件夹或文件", True)
             return "break"
         if self._dc_sel is None or not (0 <= self._dc_sel < len(self._dc_items)):
-            self._dc_set_hint("先在下面点选一个文件夹图标", True)
+            self._dc_set_hint("先在下面点选一个图标", True)
             return "break"
         item = self._dc_items[self._dc_sel]
         if item == "..":
@@ -3984,10 +4060,14 @@ class ReminderApp:
             parent = os.path.dirname(cur)
             if parent and parent != cur:
                 self._dc_load(parent)
-        else:
-            self._dc_load(os.path.join(self._dc_cur, item))
+            return "break"
+        target = os.path.join(self._dc_cur, item)
+        if self._dc_file_mode() and os.path.isfile(target):
+            self._close_dir_chooser()
+            self._on_import_file_picked(target)
+            return "break"
+        self._dc_load(target)
         return "break"
-
     def _dc_show_new_row(self):
         if self._dc_nf_row is None:
             return
@@ -3995,14 +4075,20 @@ class ReminderApp:
             if not self._dc_nf_row.winfo_ismapped():
                 self._dc_nf_row.pack(fill="x", padx=10, pady=(0, 8), after=self._dc_path_entry.master)
             self._dc_nf_ent.delete(0, "end")
-            self._dc_nf_ent.insert(0, "提醒导出" if getattr(self, "_dc_mode", "data") == "export" else "提醒数据")
+            mode = getattr(self, "_dc_mode", "data")
+            if mode == "import_file":
+                default_name = "提醒导入"
+            elif mode in ("export", "export_pick"):
+                default_name = "提醒导出"
+            else:
+                default_name = "提醒数据"
+            self._dc_nf_ent.insert(0, default_name)
             self._dc_nf_ent.focus_set()
             self._dc_nf_ent.selection_range(0, "end")
             self._dc_nf_ent.icursor("end")
             self._dc_set_hint(f"将在当前文件夹里新建：{self._dc_cur}")
         except tk.TclError:
             pass
-
     def _dc_hide_new_row(self):
         if self._dc_nf_row is not None:
             try:
@@ -4019,12 +4105,14 @@ class ReminderApp:
         try:
             if not btn.winfo_exists():
                 return
-            ok = (self._dc_sel is not None and 0 <= self._dc_sel < len(self._dc_items)
-                  and self._dc_items[self._dc_sel] != "..")
+            ok = False
+            if self._dc_sel is not None and 0 <= self._dc_sel < len(self._dc_items):
+                item = self._dc_items[self._dc_sel]
+                if item != ".." and os.path.isdir(os.path.join(self._dc_cur or "", item)):
+                    ok = True
             btn.configure(foreground=("#FF8A8A" if self.dark else "#E5484D") if ok else self.pal["sub"])
         except (tk.TclError, AttributeError):
             pass
-
     def _dc_selected_target(self):
         """返回当前选中的子文件夹 (名称, 完整路径)，未选中或选中的是“上一级”则返回 (None, None)。"""
         if self._dc_sel is None or not (0 <= self._dc_sel < len(self._dc_items)):
@@ -4046,7 +4134,7 @@ class ReminderApp:
             self._dc_set_hint("先在网格里选中要删除的文件夹（“上一级”不能删除）", True)
             return "break"
         if os.path.islink(target) or not os.path.isdir(target):
-            self._dc_set_hint("只能删除普通文件夹，链接或快捷方式请到文件管理器里处理", True)
+            self._dc_set_hint("只能删除空文件夹；文件或快捷方式请到文件管理器里处理", True)
             return "break"
         try:
             entries = os.listdir(target)
@@ -4072,7 +4160,6 @@ class ReminderApp:
             return "break"
         self._dc_load(self._dc_cur, note=f"已删除“{item}”")
         return "break"
-
     def _dc_create_folder(self):
         if self._dc_nf_ent is None:
             return "break"
@@ -4082,6 +4169,9 @@ class ReminderApp:
             return "break"
         if name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
             self._dc_set_hint("文件夹名称不能包含 / 或 \\", True)
+            return "break"
+        if IS_WIN and (any(ch in name for ch in ':*?"<>|') or name.endswith((".", " "))):
+            self._dc_set_hint('文件夹名称不能包含 : * ? " < > |，也不能以点或空格结尾', True)
             return "break"
         parent = self._dc_cur
         if not parent or not os.path.isdir(parent):
@@ -4097,7 +4187,7 @@ class ReminderApp:
             self._dc_set_hint(f"新建失败：{ex}", True)
             return "break"
         self._dc_hide_new_row()
-        # 新建后留在当前文件夹并自动选中它：可直接“选择此文件夹”，不合适可按 Delete / 点“删除文件夹”删掉
+        # 新建后留在当前文件夹并自动选中它：不合适可按 Delete / 点“删除文件夹”删掉
         self._dc_load(parent)
         try:
             self._dc_sel = self._dc_items.index(name)
@@ -4112,8 +4202,12 @@ class ReminderApp:
             except tk.TclError:
                 pass
         if self._dc_sel is not None:
-            self._dc_set_hint(
-                f"已新建“{name}”并选中；直接点“选择此文件夹”即用它，不合适可按 Delete、右键选“删除文件夹”或点左下角“删除文件夹”删掉")
+            if self._dc_file_mode():
+                self._dc_set_hint(
+                    f"已在当前文件夹新建“{name}”并选中；双击它进入后可继续新建或选文件，不合适可按 Delete 或点“删除文件夹”删掉")
+            else:
+                self._dc_set_hint(
+                    f"已新建“{name}”并选中；直接点“选择此文件夹”即用它，不合适可按 Delete、右键选“删除文件夹”或点左下角“删除文件夹”删掉")
         return "break"
 
     def _dc_on_escape(self):
@@ -4126,38 +4220,62 @@ class ReminderApp:
         self._close_dir_chooser()
 
     def _dc_confirm(self):
+        mode = getattr(self, "_dc_mode", "data")
+        is_file = mode == "import_file"
         # 路径框里改过但没按回车的，也按框里的路径来
         try:
             typed_raw = self._dc_path_entry.get().strip()
         except Exception:
             typed_raw = ""
-        typed = self._dc_norm_path(typed_raw) if typed_raw else ""
-        if typed and typed != self._dc_cur:
-            if not os.path.isdir(typed):
-                self._dc_set_hint("路径框里的文件夹不存在，请检查后重试", True)
+        typed = self._dc_resolve_path(typed_raw, keep_file=is_file) if typed_raw else ""
+        if typed:
+            if is_file and os.path.isfile(typed):
+                self._close_dir_chooser()
+                self._on_import_file_picked(typed)
                 return "break"
-            if not self._dc_load(typed):
-                return "break"
+            if typed != self._dc_cur:
+                if not os.path.isdir(typed):
+                    self._dc_set_hint("路径框里的文件夹或文件不存在，请检查后重试", True)
+                    return "break"
+                if not self._dc_load(typed):
+                    return "break"
         cur = self._dc_cur
         target = cur
+        sel_item = None
         try:
             if self._dc_sel is not None and 0 <= self._dc_sel < len(self._dc_items):
-                item = self._dc_items[self._dc_sel]
-                if item != "..":
-                    target = os.path.join(cur, item)
+                sel_item = self._dc_items[self._dc_sel]
+                if sel_item != "..":
+                    target = os.path.join(cur, sel_item)
         except (tk.TclError, IndexError):
-            pass
+            sel_item = None
+        if is_file:
+            if sel_item and sel_item != "..":
+                if os.path.isfile(target):
+                    self._close_dir_chooser()
+                    self._on_import_file_picked(target)
+                    return "break"
+                if os.path.isdir(target):
+                    # 选中的是文件夹：进入它继续挑选文件
+                    self._dc_load(target)
+                    return "break"
+            self._dc_set_hint("请先点选一个要导入的文件（或双击文件夹进入；也可在路径框粘贴文件完整路径按回车）", True)
+            return "break"
         if not target or not os.path.isdir(target):
             self._dc_set_hint("请先选择一个存在的文件夹", True)
             return "break"
-        mode = getattr(self, "_dc_mode", "data")
+        if mode == "export_pick":
+            if not self._apply_export_dir(target):
+                return "break"
+            self._close_dir_chooser()
+            self._open_export()
+            return "break"
         self._close_dir_chooser()
         if mode == "export":
             self._apply_export_dir(target)
         else:
             self._change_data_dir(target)
         return "break"
-
     def _close_dir_chooser(self):
         try:
             if getattr(self, "ime", None) is not None and self.ime.active in (
@@ -4327,6 +4445,25 @@ class ReminderApp:
     def _preview_text(text, limit=19):
         one = " ".join(str(text).replace("\r", " ").replace("\n", " ").split())
         return one if len(one) <= limit else one[:limit] + "…"
+
+    def _export_clicked(self):
+        """底栏“导出”：先在统一的路径选择窗里选目标文件夹（可在整台电脑任意位置），确认后再打开导出清单。"""
+        if self.export_win is not None:
+            try:
+                if self.export_win.winfo_exists():
+                    self.export_win.lift()
+                    self.export_win.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self.export_win = None
+        if self.editing_id:
+            self._harvest_edit(self.editing_id)
+            self.save()
+        init = self.export_dir if os.path.isdir(self.export_dir) else desktop_dir()
+        if not os.path.isdir(init):
+            init = os.path.expanduser("~")
+        self._open_dir_chooser(init, mode="export_pick")
 
     def _open_export(self):
         if self.export_win is not None:
@@ -4614,7 +4751,7 @@ class ReminderApp:
 
     def _apply_export_dir(self, chosen):
         if not chosen:
-            return
+            return False
         chosen = os.path.abspath(chosen)
         try:
             os.makedirs(chosen, exist_ok=True)
@@ -4626,18 +4763,25 @@ class ReminderApp:
             except OSError:
                 pass
         except Exception as e:
-            self._set_export_hint(f"该文件夹无法写入：{e}", True)
-            return
+            msg = f"该文件夹无法写入：{e}"
+            self._set_export_hint(msg, True)
+            if getattr(self, "_dc_mode", None) == "export_pick":
+                self._dc_set_hint(msg, True)
+            self._toast(msg, 4000)
+            return False
         self.export_dir = chosen
-        self.save()
+        try:
+            self.save()
+        except Exception:
+            pass
         try:
             self.export_dir_lbl.configure(text=self._short_path(chosen))
         except (tk.TclError, AttributeError):
             pass
         self._set_export_hint("导出文件夹已更改并记住")
-
+        return True
     def _close_export(self):
-        if getattr(self, "_dc_mode", "data") == "export":
+        if getattr(self, "_dc_mode", "data") in ("export", "export_pick"):
             self._close_dir_chooser()
         if self.export_win is not None:
             try:
@@ -4736,10 +4880,88 @@ class ReminderApp:
         return path
 
     # ---------- 导入 ----------
-    def _open_import(self):
+    def _import_clicked(self):
+        """底栏“导入”：先在统一的路径选择窗里选要导入的文件（可在整台电脑任意位置），选好后再打开导入确认窗。"""
         if self.import_win is not None:
             try:
                 if self.import_win.winfo_exists():
+                    self.import_win.lift()
+                    self.import_win.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self.import_win = None
+        self._open_dir_chooser(self._start_import_dir(), mode="import_file")
+
+    def _start_import_dir(self):
+        """导入文件选择窗的起始文件夹：输入框里已有路径就用它所在目录 > 上次导入目录 > 桌面 > 主目录。"""
+        p = ""
+        try:
+            ent = getattr(self, "_import_path_ent", None)
+            if ent is not None and ent.winfo_exists():
+                p = ent.get().strip().strip('"').strip("'")
+        except Exception:
+            p = ""
+        if p:
+            try:
+                if os.path.isfile(p):
+                    return os.path.dirname(os.path.abspath(p))
+                if os.path.isdir(p):
+                    return os.path.abspath(p)
+            except Exception:
+                pass
+        d = getattr(self, "import_dir", "") or ""
+        if d and os.path.isdir(d):
+            return d
+        desk = desktop_dir()
+        if os.path.isdir(desk):
+            return desk
+        return os.path.expanduser("~")
+
+    def _on_import_file_picked(self, path):
+        """路径选择窗选定导入文件后的统一回调：记住目录；已开导入窗就更新预览，否则打开导入窗。"""
+        path = os.path.abspath(str(path or ""))
+        if not path or not os.path.isfile(path):
+            return
+        self.import_dir = os.path.dirname(path)
+        try:
+            self.save()
+        except Exception:
+            pass
+        win_open = False
+        if self.import_win is not None:
+            try:
+                win_open = bool(self.import_win.winfo_exists())
+            except tk.TclError:
+                win_open = False
+        if win_open:
+            try:
+                self._import_path_ent.delete(0, "end")
+                self._import_path_ent.insert(0, path)
+            except (tk.TclError, AttributeError):
+                pass
+            self._set_import_hint(" ")
+            self._import_refresh_preview()
+            try:
+                self.import_win.lift()
+                self.import_win.focus_force()
+            except tk.TclError:
+                pass
+            return
+        self._open_import(path)
+
+    def _open_import(self, preselect_path=None):
+        if self.import_win is not None:
+            try:
+                if self.import_win.winfo_exists():
+                    if preselect_path:
+                        try:
+                            self._import_path_ent.delete(0, "end")
+                            self._import_path_ent.insert(0, preselect_path)
+                        except (tk.TclError, AttributeError):
+                            pass
+                        self._set_import_hint(" ")
+                        self._import_refresh_preview()
                     self.import_win.lift()
                     self.import_win.focus_force()
                     return
@@ -4862,8 +5084,15 @@ class ReminderApp:
         new_h = min(sh - S(80), max(S(260), need_h))
         if abs(new_h - H) > 2:
             H = new_h
-            y = max(S(8), min(y, sh - H - S(48)))
+            y = max(S(8), min(y, sh - H - S(48)))   # 底部留出标题栏/边框空间，避免窗口被屏幕截掉
             w.geometry(f"{W}x{H}+{x}+{y}")
+        if preselect_path:
+            try:
+                self._import_path_ent.delete(0, "end")
+                self._import_path_ent.insert(0, preselect_path)
+            except (tk.TclError, AttributeError):
+                pass
+            self._import_refresh_preview()
         w.lift()
         w.focus_force()
 
@@ -4894,25 +5123,8 @@ class ReminderApp:
                 pass
 
     def _import_pick_file(self):
-        init = os.path.join(desktop_dir(), "")
-        if not os.path.isdir(init):
-            init = os.path.expanduser("~")
-        try:
-            path = filedialog.askopenfilename(
-                parent=self.import_win, title="选择要导入的文件", initialdir=init,
-                filetypes=[("支持的导入文件", "*.txt *.csv *.md"), ("纯文本", "*.txt"),
-                           ("CSV 表格", "*.csv"), ("Markdown 文档", "*.md"), ("所有文件", "*.*")])
-        except Exception:
-            path = ""
-        if not path:
-            return
-        try:
-            self._import_path_ent.delete(0, "end")
-            self._import_path_ent.insert(0, path)
-        except tk.TclError:
-            return
-        self._set_import_hint(" ")
-        self._import_refresh_preview()
+        """导入窗内“选择文件…”：同样打开统一的路径选择窗（可在整台电脑任意位置选）。"""
+        self._open_dir_chooser(self._start_import_dir(), mode="import_file")
 
     def _import_refresh_preview(self):
         """解析输入框里的文件并在预览行显示识别结果；返回 (items, fmt) 或 None。"""
@@ -6156,7 +6368,7 @@ def main():
                 time.sleep(0.25)
             print("已有实例在运行，已唤起它的窗口。")
             return
-        runtime_log("启动 v1.5.0：本实例 pid=%d" % os.getpid())
+        runtime_log("启动 v1.6.0：本实例 pid=%d" % os.getpid())
     ReminderApp()
 
 
