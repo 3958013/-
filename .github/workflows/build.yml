@@ -128,26 +128,28 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.6.0-win7-win11
-          name: Desktop Reminder Portable v1.6.0 (Windows 7 SP1 - Windows 11)
+          tag_name: v1.7.0-win7-win11
+          name: Desktop Reminder Portable v1.7.0 (Windows 7 SP1 - Windows 11)
           body: |
             Python 3.8.10 + PyInstaller 5.13.2, UCRT runtime DLLs bundled.
 
-            Changes in v1.6.0 (Windows, synced with Linux v1.6.0):
-            - clicking "Import" first opens the unified path picker to choose the file to import
-              (whole computer: any drive / folder / hidden folder, or paste a full path and press Enter);
-              the import confirm dialog then opens pre-filled with a live preview, and its "choose file"
-              button opens the very same path picker
-            - clicking "Export" first opens the same path picker to choose the target folder
-              (starts at the last export folder, "select folder and continue"), then the export list dialog
-            - file mode lists folders and files in one grid (folders first); double-click a folder to enter,
-              double-click a file to pick it; "new folder" works in place in any current directory
-              (Windows: rejects : * ? " < > | and names ending with a dot or space)
-            - import, export, data-folder and "new folder" share one identical picker: free path input,
-              drop-down with recent / whole computer (all drive letters) / common places, up, show hidden,
-              right-click menu, Delete key; last import folder remembered (import_dir in data file)
-            - all v1.4.0 / v1.5.0 features kept: anti-repeat flashing with 3-minute hard gap, persisted round
-              progress, runtime log, startup cleanup of old instances, import formats + template generator
+            Changes in v1.7.0 (Windows, synced with Linux v1.7.0):
+            - export is limited to completed (done) items only, in both the main window footer
+              "Export" and the "completed reminders over 1 day old" dialog; todo / in-progress
+              items no longer appear in the export list, with a second status check before writing
+            - the export dialog gains selectable options:
+              * export scope: all done / only those done for over a day / manually picked
+              * field details: done time, input date, created time, updated time (each toggleable;
+                applies to .md / .csv / .txt headers and per-item meta lines)
+              * delete the exported completed items in the app after a successful export
+                (off by default; asks for confirmation before deleting)
+            - users can choose the save folder freely via the unified whole-computer path picker
+              (same picker as v1.6.0; "Change..." inside the export dialog, remembered as export_dir)
+            - the window title bar now shows the current app version (e.g. "桌面提醒 v1.7.0"),
+              and the export dialog title shows it too
+            - all v1.4.0 / v1.5.0 / v1.6.0 features kept: anti-repeat flashing with 3-minute hard gap,
+              persisted round progress, runtime log, startup cleanup of old instances, import formats +
+              template generator, unified path picker for import / export / data folder / new folder
             - Windows specifics: real desktop folder via SHGetFolderPathW (OneDrive redirect safe);
               tasklist-based old-instance scan; loopback TCP single-instance wake; OpenProcess liveness;
               msvcrt byte-range locks

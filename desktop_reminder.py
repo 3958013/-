@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-桌面提醒工具（v1.6.0 · Windows 免安装版）
+桌面提醒工具（v1.7.0 · Windows 免安装版）
 
 功能：
 - 一条条录入提醒内容，不限条数（无上限）、不限字数；每条自动记录输入日期，导出时单列保存
@@ -15,8 +15,9 @@
   退出重开/重启电脑也接着走，不会把上一轮没处理的过程从头再演一遍
 - 提醒内容和编辑内容默认全部保存：停止输入约 1.2 秒自动写回并落盘，编辑框失焦、隐藏主窗、退出前也会保存；
   取消编辑回滚到原文
-- 已完成提醒满 1 天后弹窗提示：可【导出备份】（写出“已完成提醒备份_时间戳.txt”，含完成时间）、
-  【在应用内删除】（确认后仅删这些满 1 天的已完成条目）、【稍后再说】（24 小时后再提示）
+- 已完成提醒满 1 天后弹窗提示：可【导出已完成】（进入导出窗，默认只勾选满 1 天的已完成条目，
+  可选范围 / 字段明细 / 导出后是否删除 / 保存文件夹）、【在应用内删除】（确认后仅删这些满 1 天的已完成条目）、
+  【稍后再说】（24 小时后再提示）
 - 内容里写了时间要求（如“今天下午3点前”“18:00”“周五前”“下班前”）时，
   离截止时间越近闪烁颜色越亮；截止前最后一次提醒会播放系统提示音
 - 闪烁条点击后只显示这一条提醒内容，点“更多”再展开全部提醒列表
@@ -30,6 +31,9 @@
 - 导入文件、导出文件夹、数据位置与新建文件夹共用同一套路径选择对话框，可在整个电脑范围内自由选择：
   路径框直接输入任意文件/文件夹路径（根目录、其它分区、U 盘、隐藏文件夹），下拉菜单列出所有磁盘/挂载点，
   可切换显示隐藏文件夹，新建文件夹在当前所在目录创建
+- 导出仅限「已完成」事项：主界面底栏「导出」与「已完成提醒已满 1 天」弹窗共用同一导出窗，
+  可选导出范围（全部已完成 / 仅满 1 天 / 手动勾选）、导出后是否在应用内删除、导出字段明细，
+  并通过统一路径选择窗自选保存文件夹；主窗标题栏显示当前版本号
 
 运行：在 Windows 7 SP1 / 8 / 10 / 11 下直接双击 "桌面提醒工具.exe"（免安装，无需先装 Python）
 数据文件：默认同 exe 目录 reminders_data.json，可在程序内改到任意文件夹（含全部条数与编辑内容）
@@ -57,6 +61,9 @@ import tkinter.font as tkfont
 from collections import deque
 from tkinter import messagebox, ttk
 from uuid import uuid4
+
+APP_VERSION = "1.7.0"      # 当前应用版本号，显示在标题栏与启动日志中
+
 
 def _app_base_dir():
     """确定程序所在文件夹：源码运行时取脚本目录；PyInstaller 冻结后取 exe 所在目录。"""
@@ -1975,6 +1982,13 @@ class ReminderApp:
         self.import_dir = ""         # 上次导入文件所在文件夹（下次打开选择窗时沿用）
         self._export_selected = set()
         self._export_rows = {}
+        self._export_scope_var = None     # 导出范围："all_done" / "overdue" / "picked"
+        self._export_scope_btns = {}
+        self._export_field_vars = {}      # 导出字段明细开关 {key: BooleanVar}
+        self._export_field_cells = {}
+        self._export_del_var = None       # 导出后是否在应用内删除
+        self._export_del_cell = None
+        self._export_from_cleanup = False # 本次导出窗是否由「已完成提醒已满 1 天」弹窗打开
         self._toast_job = None
         self.data_win = None      # 数据保存位置弹窗
         self._data_path_lbl = None
@@ -2031,7 +2045,7 @@ class ReminderApp:
         self.win_w, self.win_h = WIN_W, WIN_H
         self._fallback_img = None
         self._apply_window_icon(self.root)
-        self.root.title("桌面提醒")
+        self.root.title(f"桌面提醒 v{APP_VERSION}")
         self.root.configure(background=self.pal["bg"])
         self.fam = pick_font(self.root)
         self._init_fonts()
@@ -4465,7 +4479,17 @@ class ReminderApp:
             init = os.path.expanduser("~")
         self._open_dir_chooser(init, mode="export_pick")
 
-    def _open_export(self):
+    def _export_candidates(self):
+        """导出候选：仅限已完成事项，按录入顺序。"""
+        return [t for t in self._sorted_tasks() if t["status"] == "done"]
+
+    def _scope_ids(self, scope):
+        """按导出范围算出默认勾选的已完成条目 id 集合。"""
+        if scope == "overdue":
+            return {t["id"] for t in self._done_overdue_tasks()}
+        return {t["id"] for t in self._export_candidates()}
+
+    def _open_export(self, scope="all_done", from_cleanup=False):
         if self.export_win is not None:
             try:
                 if self.export_win.winfo_exists():
@@ -4490,9 +4514,21 @@ class ReminderApp:
         w = tk.Toplevel(self.root)
         self._apply_window_icon(w)
         self.export_win = w
+        self._export_from_cleanup = from_cleanup
         self._export_rows = {}
-        self._export_selected = {t["id"] for t in self.tasks}
-        w.title("导出提醒")
+        self._export_scope_var = tk.StringVar(value=scope)
+        self._export_scope_btns = {}
+        self._export_field_vars = {
+            "done_at": tk.BooleanVar(value=True),
+            "input_date": tk.BooleanVar(value=True),
+            "created": tk.BooleanVar(value=True),
+            "updated": tk.BooleanVar(value=True),
+        }
+        self._export_field_cells = {}
+        self._export_del_var = tk.BooleanVar(value=False)
+        self._export_del_cell = None
+        self._export_selected = self._scope_ids(scope)
+        w.title(f"导出已完成提醒 v{APP_VERSION}")
         w.configure(background=p["bg"])
         w.resizable(False, False)
         w.transient(self.root)
@@ -4504,7 +4540,7 @@ class ReminderApp:
         # 标题行（标题 + 已选计数）
         headbar = tk.Frame(outer, background=p["bg"])
         headbar.pack(fill="x", padx=16, pady=(12, 6))
-        head = tk.Label(headbar, text="导出提醒", background=p["bg"], foreground=p["text"],
+        head = tk.Label(headbar, text="导出已完成提醒", background=p["bg"], foreground=p["text"],
                          font=self.f_title, anchor="w")
         head.pack(side="left")
         self.export_count_lbl = tk.Label(headbar, text="", background=p["bg"], foreground=p["sub"],
@@ -4514,7 +4550,7 @@ class ReminderApp:
         # 选择行（说明 + 全选/全不选）
         selbar = tk.Frame(outer, background=p["bg"])
         selbar.pack(fill="x", padx=16, pady=(0, 5))
-        sel_lbl = tk.Label(selbar, text="选择要导出的提醒（点条目勾选 / 取消）", background=p["bg"],
+        sel_lbl = tk.Label(selbar, text="仅导出已完成事项（点条目勾选 / 取消）", background=p["bg"],
                             foreground=p["sub"], font=self.f_tiny, anchor="w")
         sel_lbl.pack(side="left")
         none_lbl = tk.Label(selbar, text="全不选", background=p["bg"], foreground=p["sub"],
@@ -4532,7 +4568,7 @@ class ReminderApp:
         # 条目清单（可滚动）
         list_card = tk.Frame(outer, background=p["panel"], highlightthickness=1, highlightbackground=p["border"])
         list_card.pack(fill="x", padx=16, pady=(0, 4))
-        exp_canvas = tk.Canvas(list_card, background=p["panel"], highlightthickness=0, bd=0, height=S(186))
+        exp_canvas = tk.Canvas(list_card, background=p["panel"], highlightthickness=0, bd=0, height=S(160))
         exp_bar = ttk.Scrollbar(list_card, orient="vertical", style="Exp.Vertical.TScrollbar",
                                 command=exp_canvas.yview)
         exp_canvas.configure(yscrollcommand=exp_bar.set, yscrollincrement=1)
@@ -4545,18 +4581,80 @@ class ReminderApp:
         exp_canvas.bind("<Configure>", lambda e, c=exp_canvas, iw=exp_win: c.itemconfigure(iw, width=e.width))
         inner.bind("<Configure>", lambda e, c=exp_canvas: c.configure(scrollregion=c.bbox("all")))
 
-        if not self.tasks:
-            empty = tk.Label(inner, text="还没有提醒事项，先添加再导出", background=p["panel"],
-                              foreground=p["sub"], font=self.f_tiny, padx=10, pady=26)
+        candidates = self._export_candidates()
+        if not candidates:
+            empty = tk.Label(inner, text="还没有已完成提醒，先把条目标为「已完成」再导出",
+                              background=p["panel"], foreground=p["sub"], font=self.f_tiny, padx=10, pady=26)
             empty.pack(fill="x")
         else:
-            for t in self._sorted_tasks():
+            for t in candidates:
                 self._build_export_row(inner, t)
 
         # 提示行（勾选为空、改目录结果等）
         self._export_hint = tk.Label(outer, text=" ", background=p["bg"], foreground=p["sub"],
                                       font=self.f_tiny, anchor="w")
         self._export_hint.pack(fill="x", padx=16, pady=(0, 2))
+
+        # 导出范围（快捷勾选已完成条目）
+        scope_card = tk.Frame(outer, background=p["panel"], highlightthickness=1, highlightbackground=p["border"])
+        scope_card.pack(fill="x", padx=16, pady=(0, 6))
+        tk.Label(scope_card, text="导出范围", background=p["panel"], foreground=p["sub"],
+                 font=self.f_tiny, anchor="w").pack(anchor="w", padx=10, pady=(5, 0))
+        srow = tk.Frame(scope_card, background=p["panel"])
+        srow.pack(fill="x", padx=10, pady=(0, 6))
+        for key, text in (("all_done", "全部已完成"), ("overdue", "仅满 1 天"), ("picked", "手动勾选")):
+            b = tk.Label(srow, text=text, background=p["hover"], foreground=p["sub"],
+                         font=self.f_tiny, padx=8, pady=2)
+            b.pack(side="left", padx=(0, 6))
+            b.bind("<Button-1>", lambda e, k=key: self._set_export_scope(k))
+            self._export_scope_btns[key] = b
+        self._paint_export_scope()
+
+        # 字段明细 + 导出后是否删除
+        opt_card = tk.Frame(outer, background=p["panel"], highlightthickness=1, highlightbackground=p["border"])
+        opt_card.pack(fill="x", padx=16, pady=(0, 6))
+        tk.Label(opt_card, text="导出字段明细", background=p["panel"], foreground=p["sub"],
+                 font=self.f_tiny, anchor="w").pack(anchor="w", padx=10, pady=(5, 0))
+        frow_opt = tk.Frame(opt_card, background=p["panel"])
+        frow_opt.pack(fill="x", padx=10, pady=(0, 4))
+        for key, text in (("done_at", "完成时间"), ("input_date", "输入日期"),
+                          ("created", "创建时间"), ("updated", "更新时间")):
+            cell = tk.Canvas(frow_opt, width=S(16), height=S(16), background=p["panel"],
+                             highlightthickness=0, bd=0)
+            cell.pack(side="left")
+            flbl = tk.Label(frow_opt, text=text, background=p["panel"], foreground=p["text"],
+                            font=self.f_tiny, pady=2)
+            flbl.pack(side="left", padx=(3, 10))
+            self._export_field_cells[key] = (cell, flbl, self._export_field_vars[key])
+
+            def toggle_field(e=None, k=key):
+                v = self._export_field_vars[k]
+                v.set(not v.get())
+                self._paint_export_field(k)
+                return "break"
+
+            for ww in (cell, flbl):
+                ww.bind("<Button-1>", toggle_field)
+            self._paint_export_field(key)
+
+        drow = tk.Frame(opt_card, background=p["panel"])
+        drow.pack(fill="x", padx=10, pady=(0, 6))
+        dcell = tk.Canvas(drow, width=S(16), height=S(16), background=p["panel"],
+                          highlightthickness=0, bd=0)
+        dcell.pack(side="left")
+        dlbl = tk.Label(drow, text="导出后在应用内删除这些已完成提醒（删除前会再确认）",
+                        background=p["panel"], foreground=p["text"], font=self.f_tiny, pady=2)
+        dlbl.pack(side="left", padx=(3, 0))
+        self._export_del_cell = (dcell, dlbl, self._export_del_var)
+
+        def toggle_del(e=None):
+            self._export_del_var.set(not self._export_del_var.get())
+            self._paint_export_del()
+            return "break"
+
+        for ww in (dcell, dlbl):
+            ww.bind("<Button-1>", toggle_del)
+        self._paint_export_del()
 
         # 导出文件夹
         fold = tk.Frame(outer, background=p["panel"], highlightthickness=1, highlightbackground=p["border"])
@@ -4641,13 +4739,79 @@ class ReminderApp:
         self._update_export_count()
         w.update_idletasks()
         need_h = outer.winfo_reqheight()
-        new_h = min(sh - S(80), max(S(260), need_h))
+        max_h = sh - S(80)
+        if need_h > max_h:   # 屏幕较矮时优先压缩清单高度，保证底部选项与按钮不被裁掉
+            list_h = exp_canvas.cget("height")
+            reduce = min(need_h - max_h, max(0, int(list_h) - S(84)))
+            if reduce > 0:
+                exp_canvas.configure(height=int(list_h) - reduce)
+                w.update_idletasks()
+                need_h = outer.winfo_reqheight()
+        new_h = min(max_h, max(S(260), need_h))
         if abs(new_h - H) > 2:
             H = new_h
             y = max(S(8), min(y, sh - H - S(48)))   # 底部留出标题栏/边框空间，避免窗口被屏幕截掉
             w.geometry(f"{W}x{H}+{x}+{y}")
         w.lift()
         w.focus_force()
+
+    def _draw_export_check(self, canvas, on, bg):
+        """统一绘制导出窗内的小勾选框。"""
+        canvas.delete("all")
+        canvas.configure(background=bg)
+        if on:
+            col = self.pal["accent"]
+            canvas.create_rectangle(S(1), S(1), S(14), S(14), fill=col, outline=col)
+            canvas.create_line(S(4), S(8), S(6), S(11), S(11), S(4), fill="#FFFFFF", width=S(2))
+        else:
+            canvas.create_rectangle(S(1), S(1), S(14), S(14), fill=bg, outline=self.pal["sub"])
+
+    def _paint_export_scope(self):
+        cur = getattr(self, "_export_scope_var", None)
+        if cur is None:
+            return
+        key = cur.get()
+        for k, b in getattr(self, "_export_scope_btns", {}).items():
+            try:
+                if k == key:
+                    b.configure(background=self.pal["done_bg"], foreground=self.pal["done"])
+                else:
+                    b.configure(background=self.pal["hover"], foreground=self.pal["sub"])
+            except tk.TclError:
+                pass
+
+    def _set_export_scope(self, key):
+        """切换导出范围：快捷重算勾选，并同步刷新条目勾选状态与计数。"""
+        if getattr(self, "_export_scope_var", None) is None:
+            return
+        self._export_scope_var.set(key)
+        self._paint_export_scope()
+        if key != "picked":
+            self._export_selected = self._scope_ids(key)
+            for tid in self._export_rows:
+                self._refresh_export_row(tid)
+        self._set_export_hint(" ")
+        self._update_export_count()
+
+    def _paint_export_field(self, key):
+        cell = getattr(self, "_export_field_cells", {}).get(key)
+        if cell is None:
+            return
+        c, lbl, var = cell
+        try:
+            self._draw_export_check(c, var.get(), self.pal["panel"])
+        except tk.TclError:
+            pass
+
+    def _paint_export_del(self):
+        cell = getattr(self, "_export_del_cell", None)
+        if cell is None:
+            return
+        c, lbl, var = cell
+        try:
+            self._draw_export_check(c, var.get(), self.pal["panel"])
+        except tk.TclError:
+            pass
 
     def _build_export_row(self, parent, task):
         p = self.pal
@@ -4694,6 +4858,7 @@ class ReminderApp:
                 self._export_selected.add(tid)
             self._set_export_hint(" ")
             self._refresh_export_row(tid)
+            self._mark_export_picked()
             self._update_export_count()
             return "break"
 
@@ -4723,8 +4888,15 @@ class ReminderApp:
             except tk.TclError:
                 pass
 
+    def _mark_export_picked(self):
+        """手动改勾选后，把导出范围标签同步切到「手动勾选」。"""
+        v = getattr(self, "_export_scope_var", None)
+        if v is not None and v.get() != "picked":
+            v.set("picked")
+            self._paint_export_scope()
+
     def _update_export_count(self):
-        total = len(self.tasks)
+        total = len(self._export_candidates())
         sel = len(self._export_selected)
         try:
             self.export_count_lbl.configure(text=f"已选 {sel} / {total} 条")
@@ -4732,10 +4904,11 @@ class ReminderApp:
             pass
 
     def _select_all_export(self, on):
-        ids = [t["id"] for t in self.tasks]
+        ids = [t["id"] for t in self._export_candidates()]
         self._export_selected = set(ids) if on else set()
         for tid in ids:
             self._refresh_export_row(tid)
+        self._mark_export_picked()
         self._set_export_hint(" ")
         self._update_export_count()
 
@@ -4780,7 +4953,9 @@ class ReminderApp:
             pass
         self._set_export_hint("导出文件夹已更改并记住")
         return True
+
     def _close_export(self):
+        was_from_cleanup = getattr(self, "_export_from_cleanup", False)
         if getattr(self, "_dc_mode", "data") in ("export", "export_pick"):
             self._close_dir_chooser()
         if self.export_win is not None:
@@ -4796,6 +4971,15 @@ class ReminderApp:
         self._export_hint = None
         self.export_count_lbl = None
         self.export_dir_lbl = None
+        self._export_scope_var = None
+        self._export_scope_btns = {}
+        self._export_field_vars = {}
+        self._export_field_cells = {}
+        self._export_del_var = None
+        self._export_del_cell = None
+        self._export_from_cleanup = False
+        if was_from_cleanup:
+            self._snooze_cleanup()
 
     def _open_export_dir(self):
         try:
@@ -4803,25 +4987,46 @@ class ReminderApp:
         except Exception as e:
             self._toast(f"打不开文件夹：{e}", 3000)
 
+    def _export_fields(self):
+        """读取导出字段明细开关；全关时返回全 False。"""
+        return {k: bool(v.get()) for k, v in getattr(self, "_export_field_vars", {}).items()}
+
     def _do_export(self, fmt):
         ids = set(getattr(self, "_export_selected", set()))
-        tasks = [t for t in self._sorted_tasks() if t["id"] in ids]
+        # 双保险：导出内容严格限定在已完成事项
+        tasks = [t for t in self._export_candidates() if t["id"] in ids and t["status"] == "done"]
         if not tasks:
-            msg = "请至少勾选一条提醒" if self.tasks else "还没有可导出的提醒"
+            msg = "请至少勾选一条已完成提醒" if self._export_candidates() else "还没有已完成的提醒"
             self._set_export_hint(msg, True)
             return
         try:
-            path = self._write_export(fmt, tasks, self.export_dir)
+            path = self._write_export(fmt, tasks, self.export_dir, fields=self._export_fields())
         except Exception as e:
             self._set_export_hint(f"导出失败：{e}", True)
             self._toast(f"导出失败：{e}", 5000)
             return
+        del_after = bool(getattr(self, "_export_del_var", None) and self._export_del_var.get())
+        ans = False
+        if del_after:
+            try:
+                ans = messagebox.askyesno(
+                    "删除已完成提醒",
+                    f"已导出 {len(tasks)} 条到：\n{path}\n\n是否现在在应用内删除这 {len(tasks)} 条已完成提醒？\n删除后无法恢复。",
+                    parent=self.export_win)
+            except Exception:
+                ans = False
         self._close_export()
-        self._toast(f"已导出 {len(tasks)} 条：{os.path.basename(path)}", 5000)
+        if del_after and ans:
+            removed = self._delete_done_items(tasks)
+            self._toast(f"已导出并在应用内删除 {removed} 条已完成提醒", 5000)
+        else:
+            self._toast(f"已导出 {len(tasks)} 条：{os.path.basename(path)}", 5000)
 
-    def _write_export(self, fmt, tasks=None, out_dir=None, base_name=None):
+    def _write_export(self, fmt, tasks=None, out_dir=None, base_name=None, fields=None):
         if tasks is None:
-            tasks = self._sorted_tasks()
+            tasks = self._export_candidates()
+        if fields is None:
+            fields = {"done_at": True, "input_date": True, "created": True, "updated": True}
         out_dir = out_dir or self.export_dir
         now = datetime.datetime.now()
         stamp = now.strftime("%Y%m%d_%H%M%S")
@@ -4831,6 +5036,19 @@ class ReminderApp:
         counts = "，".join(
             f"{STATUS_LABEL[s]} {sum(1 for t in tasks if t['status'] == s)} 条" for s in STATUS_ORDER
         )
+
+        def meta_of(t, sep):
+            parts = []
+            if fields.get("input_date", True):
+                parts.append(f"输入日期：{task_input_date(t)}")
+            if fields.get("created", True):
+                parts.append(f"创建：{t.get('created', '')}")
+            if fields.get("updated", True):
+                parts.append(f"更新：{t.get('updated', '')}")
+            if fields.get("done_at", True) and t.get("done_at"):
+                parts.append(f"完成：{t['done_at']}")
+            return sep.join(parts)
+
         if fmt == "md":
             path = os.path.join(out_dir, base + ".md")
             lines = ["# 提醒清单", "", f"导出时间：{shown}", f"共 {len(tasks)} 条：{counts}", ""]
@@ -4846,8 +5064,9 @@ class ReminderApp:
                         lines.append(f"{i}. ~~{body}~~  ")
                     else:
                         lines.append(f"{i}. {body}  ")
-                    done_part = f"　完成：{t['done_at']}" if t.get("done_at") else ""
-                    lines.append(f"   - 输入日期：{task_input_date(t)}　创建：{t.get('created', '')}　更新：{t.get('updated', '')}{done_part}")
+                    meta = meta_of(t, "　")
+                    if meta:
+                        lines.append(f"   - {meta}")
                 lines.append("")
             with open(path, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines).rstrip() + "\n")
@@ -4855,10 +5074,19 @@ class ReminderApp:
             path = os.path.join(out_dir, base + ".csv")
             buf = io.StringIO(newline="")
             wtr = csv.writer(buf)
-            wtr.writerow(["序号", "状态", "输入日期", "提醒内容", "创建时间", "更新时间", "完成时间"])
+            all_cols = [
+                ("序号", None, lambda t, i: i),
+                ("状态", None, lambda t, i: STATUS_LABEL[t["status"]]),
+                ("输入日期", "input_date", lambda t, i: task_input_date(t)),
+                ("提醒内容", None, lambda t, i: t["text"]),
+                ("创建时间", "created", lambda t, i: t.get("created", "")),
+                ("更新时间", "updated", lambda t, i: t.get("updated", "")),
+                ("完成时间", "done_at", lambda t, i: t.get("done_at", "")),
+            ]
+            cols = [c for c in all_cols if c[1] is None or fields.get(c[1], True)]
+            wtr.writerow([c[0] for c in cols])
             for i, t in enumerate(tasks, 1):
-                wtr.writerow([i, STATUS_LABEL[t["status"]], task_input_date(t), t["text"],
-                              t.get("created", ""), t.get("updated", ""), t.get("done_at", "")])
+                wtr.writerow([c[2](t, i) for c in cols])
             with open(path, "w", encoding="utf-8-sig", newline="") as f:
                 f.write(buf.getvalue())
         else:
@@ -4872,8 +5100,9 @@ class ReminderApp:
                 for i, t in enumerate(group, 1):
                     body = t["text"].replace("\n", "\n     ")
                     lines.append(f"{i}. {body}")
-                    done_part = f"  完成：{t['done_at']}" if t.get("done_at") else ""
-                    lines.append(f"   输入日期：{task_input_date(t)}  创建：{t.get('created', '')}  更新：{t.get('updated', '')}{done_part}")
+                    meta = meta_of(t, "  ")
+                    if meta:
+                        lines.append(f"   {meta}")
                 lines.append("")
             with open(path, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines).rstrip() + "\n")
@@ -5798,7 +6027,7 @@ class ReminderApp:
         tk.Label(outer, text="已完成提醒已满 1 天", background=p["bg"], foreground=p["text"],
                  font=self.f_title, anchor="w").pack(fill="x", padx=S(16), pady=(S(12), S(4)))
 
-        tk.Label(outer, text=f"以下 {n} 条已完成提醒已经超过 1 天。\n建议先导出备份，再在应用内删掉，免得越积越多。",
+        tk.Label(outer, text=f"以下 {n} 条已完成提醒已经超过 1 天。\n可点「导出已完成」自选范围、字段和保存位置，并可一并删除。",
                  background=p["bg"], foreground=p["sub"], font=self.f_tiny, anchor="w",
                  justify="left", wraplength=W - S(32)).pack(fill="x", padx=S(16), pady=(0, S(8)))
 
@@ -5818,16 +6047,6 @@ class ReminderApp:
                      foreground=p["sub"], font=self.f_tiny, anchor="w").pack(fill="x", padx=S(10), pady=(S(4), 0))
         tk.Frame(box, background=p["panel"], height=S(8)).pack(fill="x")
 
-        hint = tk.Label(outer, text=" ", background=p["bg"], foreground=p["sub"], font=self.f_tiny,
-                        anchor="w", justify="left", wraplength=W - S(32))
-        hint.pack(fill="x", padx=S(16), pady=(0, S(4)))
-
-        def set_hint(msg, error=False):
-            try:
-                hint.configure(text=msg, foreground="#E5484D" if error else p["sub"])
-            except tk.TclError:
-                pass
-
         btns = tk.Frame(outer, background=p["bg"])
         btns.pack(fill="x", padx=S(16), pady=(0, S(10)))
 
@@ -5839,7 +6058,7 @@ class ReminderApp:
                          font=self.f_small, padx=S(10), pady=S(4))
         b_del.pack(side="right")
 
-        b_exp = tk.Label(btns, text="导出备份", background=p["text"], foreground=p["panel"],
+        b_exp = tk.Label(btns, text="导出已完成", background=p["text"], foreground=p["panel"],
                          font=self.f_small, padx=S(12), pady=S(4))
         b_exp.pack(side="right", padx=(0, S(8)))
 
@@ -5853,7 +6072,7 @@ class ReminderApp:
             try:
                 ans = messagebox.askyesno(
                     "删除已完成提醒",
-                    f"将删除 {n} 条已完成提醒，删除后无法恢复。\n建议先点「导出备份」。\n\n确定现在删除吗？",
+                    f"将删除 {n} 条已完成提醒，删除后无法恢复。\n建议先点「导出已完成」。\n\n确定现在删除吗？",
                     parent=w)
             except Exception:
                 ans = False
@@ -5866,30 +6085,10 @@ class ReminderApp:
             return "break"
 
         def on_export(e=None):
-            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            try:
-                path = self._write_export("txt", items, self.export_dir,
-                                          base_name=f"已完成提醒备份_{stamp}")
-            except Exception as ex:
-                set_hint(f"导出失败：{ex}", True)
-                return "break"
-            set_hint(f"已导出备份：{self._short_path(path, S(360))}")
-            try:
-                ans = messagebox.askyesno(
-                    "导出备份完成",
-                    f"已导出备份到：\n{path}\n\n是否现在在应用内删掉这 {n} 条已完成提醒？",
-                    parent=w)
-            except Exception:
-                ans = False
-            if ans:
-                removed = self._delete_done_items(items)
-                self._snooze_cleanup()
-                self._close_cleanup_if_open()
-                self._toast(f"已导出备份并在应用内删除 {removed} 条已完成提醒", 5000)
-            else:
-                self._snooze_cleanup()
-                self._close_cleanup_if_open()
-                self._toast(f"已导出备份 {n} 条，提醒内容仍保留在应用内", 5000)
+            # 转入统一的「导出已完成」窗口：默认选中满 1 天的已完成条目，
+            # 可选导出范围 / 字段明细 / 导出后是否删除，并可自选保存文件夹
+            self._close_cleanup_if_open()
+            self._open_export(scope="overdue", from_cleanup=True)
             return "break"
 
         def on_close_window(e=None):
@@ -6368,7 +6567,7 @@ def main():
                 time.sleep(0.25)
             print("已有实例在运行，已唤起它的窗口。")
             return
-        runtime_log("启动 v1.6.0：本实例 pid=%d" % os.getpid())
+        runtime_log("启动 v%s：本实例 pid=%d" % (APP_VERSION, os.getpid()))
     ReminderApp()
 
 
